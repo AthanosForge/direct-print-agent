@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+# SumatraPDF is shipped inside the Windows bundle, not in git
+bin/
+build/
+dist/
+config.json
+*.log

@@ -1,0 +1,18 @@
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "RUF", "PIE", "LOG", "S", "C4", "SIM"]
+ignore = [
+    "S101",    # assert in tests
+    "S603",    # subprocess with a fixed argument list (printing commands)
+    "S607",    # lp, lpstat, powershell and schtasks are found on PATH on purpose
+]
+
+[tool.ruff.lint.per-file-ignores]
+"**/__init__.py" = ["F401"]
+"tests/**" = ["S105", "S106"]   # fake tokens
+
+[tool.ruff.lint.isort]
+known-first-party = ["direct_print_agent"]
