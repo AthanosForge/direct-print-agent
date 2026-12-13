@@ -1,6 +1,6 @@
 # Direct Print agent
 
-The local print agent of **[Direct Print for Odoo](https://github.com/AthanosForge/apps-docs/tree/main/direct-print)**,
+The local print agent of **[Direct Print for Odoo](https://athanosforge.com/apps/direct-print)**,
 the Odoo app that prints reports and carrier labels straight to the printers of your company.
 
 Odoo usually runs on a server on the internet and can't see the printers of your office. This small program runs on
@@ -30,8 +30,7 @@ SumatraPDF: nothing else to install.
 
 **Linux:** Python 3.10+ and CUPS. Clone or download this repository and run `python3 run_agent.py --setup`.
 
-The full user guide: [English](https://github.com/AthanosForge/apps-docs/blob/main/direct-print/USER_GUIDE.md) ·
-[Español](https://github.com/AthanosForge/apps-docs/blob/main/direct-print/MANUAL_USO.md).
+The full user guide, in English and Spanish: [athanosforge.com](https://athanosforge.com/apps/direct-print).
 
 ## Commands
 
@@ -68,4 +67,4 @@ separate program; their licenses are in the `licenses` folder of the bundle.
 **En español:** agente local de impresión de Direct Print para Odoo. Descarga el zip para Windows en
 [Releases](https://github.com/AthanosForge/direct-print-agent/releases/latest); antes de descomprimirlo, clic derecho ›
 Propiedades › marca **Desbloquear**. Guía completa en
-[español](https://github.com/AthanosForge/apps-docs/blob/main/direct-print/MANUAL_USO.md). Licencia MIT.
+[español](https://athanosforge.com/apps/direct-print). Licencia MIT.
