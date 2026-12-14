@@ -126,6 +126,8 @@ class OdooClient:
             jobs = self._post("/direct_print/agent/jobs", {"poll": poll, "lost": self._lost}).get("jobs")
             if not isinstance(jobs, list):  # e.g. an empty answer: it may have had jobs
                 raise OdooError("The answer of Odoo is not complete")
+            if not all(isinstance(job, dict) and type(job.get("id")) is int for job in jobs):
+                raise OdooError("The answer of Odoo has jobs that can't be read")
         except OdooError as exc:
             if exc.status not in (401, 429):  # those are refusals: no job was handed over
                 self._lost = [*self._lost, poll][-MAX_LOST:]

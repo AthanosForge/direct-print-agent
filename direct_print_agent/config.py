@@ -33,6 +33,12 @@ def load_config(path: Path) -> dict:
     config = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     if not isinstance(config, dict):
         raise ValueError("it is not a configuration")
+    raw_printers = config.get("raw_printers") or {}
+    if not isinstance(raw_printers, dict) or not all(isinstance(key, str) for key in raw_printers.values()):
+        raise ValueError("raw_printers must have the name and the address of each printer")
+    for name in ("url", "db", "token", "pdf_settings"):
+        if not isinstance(config.get(name) or "", str):
+            raise ValueError(f"{name} must be a text")
     if "token_dpapi" in config:
         try:
             config["token"] = secret.unprotect(config.pop("token_dpapi"))

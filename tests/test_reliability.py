@@ -351,7 +351,10 @@ class TestUrl(unittest.TestCase):
         self.assertEqual([path for path, _token in seen], ["/direct_print/agent/jobs"])
 
     def test_lost_answers_are_asked_again(self):
-        sent, answers = [], [b'{"jobs": [{"id"', http.client.IncompleteRead(b"x", 5), b"", b"{}"]
+        sent, answers = (
+            [],
+            [b'{"jobs": [{"id"', http.client.IncompleteRead(b"x", 5), b"", b'{"jobs": [null, {"id": 1}]}'],
+        )
         answers += [b'{"jobs": []}', b'{"jobs": []}']
 
         def opener(req, timeout):
@@ -453,6 +456,16 @@ class TestConfig(unittest.TestCase):
             config = load_config(self.path)
         self.assertFalse(paired(config))
         self.assertEqual(config["raw_printers"], {"Z": "tcp://h"}, "the rest is kept")
+
+    def test_wrong_types_do_not_stop_a_running_agent(self):
+        self.save()
+        good = json.loads(self.path.read_text(encoding="utf-8"))
+        reload = watch(self.path)
+        for wrong in ({"raw_printers": ["tcp://h"]}, {"raw_printers": {"Z": 9100}}, {"url": 5}, {"pdf_settings": [1]}):
+            self.path.write_text(json.dumps({**good, **wrong}), encoding="utf-8")
+            self.assertIsNone(reload(), wrong)
+        self.path.write_text(json.dumps({**good, "raw_printers": {"Zebra 2": "tcp://h"}}), encoding="utf-8")
+        self.assertEqual([printer.name for printer in reload().raw_printers], ["Zebra 2"])
 
     def test_broken_file_can_be_replaced_by_pairing(self):
         self.path.write_text("{half", encoding="utf-8")
