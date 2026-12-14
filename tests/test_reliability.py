@@ -8,9 +8,11 @@ import json
 import logging
 import os
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -206,11 +208,71 @@ class TestUncertain(unittest.TestCase):
         server.close()
         self.assertEqual(b"".join(received), b"^XA^XZ" * 3)
 
+    def _printer(self, behave):
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def accept():
+            conn, _ = server.accept()
+            with conn:
+                behave(conn)
+
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        return f"tcp://127.0.0.1:{server.getsockname()[1]}"
+
+    def test_printer_that_breaks_the_connection(self):
+        def reset(conn):
+            conn.recv(1000)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+
+        for size in (100_000, 5_000_000):
+            with self.assertRaises(printers.PrintError) as ctx:
+                printers.send_raw(self._printer(reset), b"x" * size)
+            self.assertTrue(ctx.exception.uncertain)
+
+    def test_printer_that_stops_reading(self):
+        free = threading.Event()
+        self.addCleanup(free.set)
+        with patch.object(printers, "RAW_STALLED", 0.5), self.assertRaises(printers.PrintError) as ctx:
+            printers.send_raw(self._printer(lambda conn: free.wait(10)), b"x" * 20_000_000, timeout=0.5)
+        self.assertTrue(ctx.exception.uncertain)
+
+    def test_slow_printer_gets_everything(self):
+        """The limit is for a printer that stops, not for a long job."""
+        received = []
+
+        def slow(conn):
+            while chunk := conn.recv(65536):
+                received.append(len(chunk))
+                time.sleep(0.02)
+
+        with patch.object(printers, "RAW_STALLED", 0.5):
+            printers.send_raw(self._printer(slow), b"x" * 5_000_000, timeout=0.5)
+        time.sleep(0.5)
+        self.assertEqual(sum(received), 5_000_000)
+
+    def test_printer_that_does_not_close_is_fine(self):
+        free = threading.Event()
+        self.addCleanup(free.set)
+        with patch.object(printers, "RAW_GOODBYE", 0.2):
+            printers.send_raw(self._printer(lambda conn: free.wait(10)), b"^XA^XZ")
+
 
 class TestUrl(unittest.TestCase):
+    def test_address_copied_from_the_browser(self):
+        for pasted in (
+            "https://X.odoo.com/odoo",
+            "https://x.odoo.com/web/login?db=a#b",
+            "https://x.odoo.com/odoo/a/1/",
+        ):
+            self.assertEqual(clean_url(pasted), "https://x.odoo.com")
+        self.assertEqual(clean_url("https://x.com/website"), "https://x.com/website")
+
     def test_only_safe_addresses(self):
         self.assertEqual(clean_url(" https://Odoo.Example.com/ "), "https://odoo.example.com")
-        for good in ("http://localhost:8069", "http://127.0.0.1:8069", "http://[::1]:8069", "https://x.com/odoo"):
+        for good in ("http://localhost:8069", "http://127.0.0.1:8069", "http://[::1]:8069", "https://x.com/erp"):
             self.assertEqual(clean_url(good), good)
         for bad in (
             "http://localhost.evil.com",
@@ -341,6 +403,24 @@ class TestConfig(unittest.TestCase):
             _code, _err, run = self.run_main()
         run.assert_called_once()
 
+    def test_token_from_another_computer_is_dropped(self):
+        stored = {"url": "https://a.com", "token_dpapi": "bm90IG1pbmU=", "raw_printers": {"Z": "tcp://h"}}
+        self.path.write_text(json.dumps(stored), encoding="utf-8-sig")
+        with self.assertLogs("direct_print_agent.config", "WARNING"):
+            config = load_config(self.path)
+        self.assertFalse(paired(config))
+        self.assertEqual(config["raw_printers"], {"Z": "tcp://h"}, "the rest is kept")
+
+    def test_broken_file_can_be_replaced_by_pairing(self):
+        self.path.write_text("{half", encoding="utf-8")
+        self.addCleanup(self._close_logs)
+        with self.assertLogs("direct_print_agent", "ERROR"):
+            self.assertEqual(self.run_main("--service")[0], 1)
+        with self.assertLogs("direct_print_agent"), patch.object(OdooClient, "pair", return_value="7.new"):
+            self.run_main("--url", "https://a.com", "--pair", "1-x")
+        self.assertEqual(load_config(self.path)["token"], "7.new")
+        self.assertTrue(self.path.with_name("agent.json.broken").exists())
+
     def test_file_is_private(self):
         self.save()
         if os.name != "nt":
@@ -360,6 +440,23 @@ class TestConfig(unittest.TestCase):
 
 
 class TestReload(AgentCase):
+    def test_printer_gets_a_moment_after_a_failure(self):
+        client = FlakyClient([named(1)])
+        waited = []
+
+        def broken(key, data, copies=1):
+            raise printers.PrintError("off")
+
+        def sleep(seconds):
+            waited.append((seconds, len(client.jobs)))
+            raise KeyboardInterrupt
+
+        agent = self.make(client)
+        agent._send_raw = agent._print_pdf = broken
+        with self.assertLogs("direct_print_agent.agent"), self.assertRaises(KeyboardInterrupt):
+            agent.run_forever(sleep=sleep)
+        self.assertEqual(len(waited), 1)
+
     def test_revoked_agent_recovers_after_pairing_again(self):
         class Revoked(FlakyClient):
             def fetch_jobs(self):

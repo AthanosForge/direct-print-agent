@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,6 +13,7 @@ import uuid
 TIMEOUT = 30
 MAX_LOST = 20  # requests without an answer that are remembered
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+ODOO_PAGE = re.compile(r"/(odoo|web)(/.*)?$")  # what people copy from the browser: https://x.odoo.com/odoo/sales
 
 
 class OdooError(Exception):
@@ -32,6 +34,8 @@ def clean_url(url: str) -> str:
     """The server address as `scheme://host[:port][/path]`. Raises ValueError if the token is not safe there."""
     parts = urllib.parse.urlsplit((url or "").strip())
     host = parts.hostname
+    if ODOO_PAGE.search(parts.path):
+        parts = parts._replace(path=ODOO_PAGE.sub("", parts.path), query="", fragment="")
     if not host or parts.username is not None or parts.query or parts.fragment:
         raise ValueError("The Odoo URL must look like https://mycompany.odoo.com")
     if parts.scheme != "https" and not (parts.scheme == "http" and host in LOCAL_HOSTS):
@@ -47,7 +51,12 @@ class OdooClient:
         # Only needed when the server hosts several databases (sent as X-Odoo-Database, Odoo 17+).
         self.database = database or None
         self._lost: list[str] = []
-        self._open = opener or urllib.request.build_opener(_NoRedirect).open
+        if not opener:
+            handlers: list = [_NoRedirect]
+            if urllib.parse.urlsplit(self.base_url).hostname in LOCAL_HOSTS:
+                handlers.append(urllib.request.ProxyHandler({}))  # plain http: never through a proxy
+            opener = urllib.request.build_opener(*handlers).open
+        self._open = opener
 
     @property
     def identity(self) -> tuple[str, str | None, str]:
@@ -91,9 +100,9 @@ class OdooClient:
         return answer
 
     def pair(self, code: str, hostname: str, version: str) -> str:
-        token = self._post("/direct_print/agent/pair", {"code": code, "hostname": hostname, "version": version}).get(
-            "token"
-        )
+        token = self._post(
+            "/direct_print/agent/pair", {"code": code.strip().upper(), "hostname": hostname, "version": version}
+        ).get("token")
         if not token:
             raise OdooError("The server did not answer like Odoo with Direct Print installed")
         return token

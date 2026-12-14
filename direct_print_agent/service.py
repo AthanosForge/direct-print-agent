@@ -8,11 +8,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import getpass
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -75,6 +77,10 @@ def task_xml(python: str, config: Path, at_startup: bool = False, user: str = ""
 """
 
 
+def _is_admin() -> bool:
+    return bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
 def protect_folder_args(folder: Path) -> list[str]:
     """Only SYSTEM and administrators may change the program; everyone else may read it. Accounts by SID, which
     does not depend on the language of Windows."""
@@ -92,14 +98,18 @@ def protect_folder_args(folder: Path) -> list[str]:
 def _install_windows(config: Path, at_startup: bool) -> str:
     python = windowless_python()
     note = ""
+    if at_startup and not _is_admin():  # before touching anything
+        raise ServiceError("Starting with Windows needs administrator rights: open the console as administrator")
     if at_startup:
         # SYSTEM runs what is in this folder. A folder created in C:\ can be changed by any user of the computer,
         # who could then run anything as SYSTEM.
         folder = LAUNCHER.parent
         if Path(python).resolve().is_relative_to(folder):
-            _run(protect_folder_args(folder))
             # The owner could undo it: administrators own it from now on.
             _run(["icacls", str(folder), "/setowner", "*S-1-5-32-544", "/T", "/Q"])
+            _run(protect_folder_args(folder))
+            # What is inside only has the permissions of the folder, not others it had of its own.
+            _run(["icacls", str(folder / "*"), "/reset", "/T", "/Q"])
             note = f"\nFrom now on only administrators can change {folder}."
         else:
             note = f"\nMake sure only administrators can change {folder} and {Path(python).parent}: SYSTEM runs them."
@@ -108,6 +118,11 @@ def _install_windows(config: Path, at_startup: bool) -> str:
     try:
         with os.fdopen(fd, "w", encoding="utf-16") as fh:
             fh.write(xml)
+        # An agent already running (maybe an older version) would go on with the old program and a revoked token, and
+        # Windows would not start the new one.
+        ended = subprocess.run(["schtasks", "/End", "/TN", TASK_NAME], capture_output=True, check=False)
+        if not ended.returncode:
+            time.sleep(2)
         _run(["schtasks", "/Create", "/F", "/TN", TASK_NAME, "/XML", path])
     finally:
         Path(path).unlink(missing_ok=True)

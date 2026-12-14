@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree
 
 from direct_print_agent import printers, service
@@ -212,8 +212,14 @@ class TestPdf(unittest.TestCase):
         ):
             with self.assertRaisesRegex(printers.PrintError, "not installed"):
                 printers.print_pdf("Gone", b"%PDF")
-            with self.assertRaisesRegex(printers.PrintError, "driver"):
+            with self.assertRaisesRegex(printers.PrintError, "driver") as ctx:
                 printers.print_pdf("Laser", b"%PDF")
+            self.assertTrue(ctx.exception.uncertain, "some pages may be out: it is not repeated alone")
+
+    def test_long_documents_have_more_time(self):
+        self.assertEqual(printers.pdf_timeout(1000), 125)
+        self.assertEqual(printers.pdf_timeout(3_000_000, 2), 310)
+        self.assertEqual(printers.pdf_timeout(50_000_000, 99), 480)
 
 
 class TestSecret(unittest.TestCase):
@@ -263,17 +269,25 @@ class TestService(unittest.TestCase):
             with (
                 patch.object(service, "LAUNCHER", folder / "run_agent.py"),
                 patch.object(service, "_run", lambda args: ran.append(args) or ""),
+                patch.object(service.subprocess, "run", return_value=Mock(returncode=1)) as end,
+                patch.object(service, "_is_admin", return_value=True, create=True) as admin,
             ):
                 with patch.object(service, "windowless_python", lambda: str(folder / "python" / "pythonw.exe")):
                     service._install_windows(folder / "c.json", at_startup=True)
-                self.assertEqual([a[0] for a in ran], ["icacls", "icacls", "schtasks", "schtasks"])
-                self.assertIn("/inheritance:r", ran[0])
+                self.assertEqual([a[0] for a in ran], ["icacls", "icacls", "icacls", "schtasks", "schtasks"])
+                self.assertIn("/inheritance:r", ran[1])
+                self.assertIn("/End", end.call_args.args[0], "the old agent stops before the new one starts")
                 ran.clear()
                 # A Python installed elsewhere, or a normal user task: no folder permissions are touched.
                 with patch.object(service, "windowless_python", lambda: sys.executable):
                     service._install_windows(folder / "c.json", at_startup=True)
                     service._install_windows(folder / "c.json", at_startup=False)
                 self.assertEqual({a[0] for a in ran}, {"schtasks"})
+                ran.clear()
+                admin.return_value = False
+                with self.assertRaisesRegex(service.ServiceError, "administrator"):
+                    service._install_windows(folder / "c.json", at_startup=True)
+                self.assertEqual(ran, [], "nothing is touched without the rights to finish")
 
     def test_systemd_unit(self):
         unit = service.systemd_unit(

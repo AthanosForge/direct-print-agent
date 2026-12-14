@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from collections.abc import Callable
@@ -12,6 +13,8 @@ from . import secret
 from .agent import Settings
 from .client import OdooClient, clean_url
 from .printers import Printer
+
+_logger = logging.getLogger(__name__)
 
 
 def server_of(config: dict) -> dict:
@@ -24,9 +27,17 @@ def server_of(config: dict) -> dict:
 
 
 def load_config(path: Path) -> dict:
-    config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    if config.get("token_dpapi"):
-        config["token"] = secret.unprotect(config.pop("token_dpapi"))
+    """Raises ValueError if the file is not a configuration. A token that cannot be decrypted (the file comes from
+    another computer, or Windows was installed again) is dropped: pairing again is the way out."""
+    # utf-8-sig: Notepad and PowerShell may add a mark at the beginning.
+    config = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    if not isinstance(config, dict):
+        raise ValueError("it is not a configuration")
+    if "token_dpapi" in config:
+        try:
+            config["token"] = secret.unprotect(config.pop("token_dpapi"))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            _logger.warning("The token in %s is not from this computer (%s): pair the agent again", path, exc)
     if config.get("token"):
         config.setdefault("paired_with", server_of(config))  # configurations from before 0.3.0
     return config

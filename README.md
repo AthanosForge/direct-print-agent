@@ -54,6 +54,12 @@ itself. Changing `--url` or `--db` without a code is refused.
 With `--at-startup` the agent runs as SYSTEM, so only administrators should be able to change its folder: the Windows
 bundle sets those permissions on its own folder when it installs the service.
 
+Its configuration and its log stay in the profile of whoever installs it: do it from an account that only
+administrators use.
+
+To update on Windows, stop the agent (`run.bat --uninstall-service`), unzip the new version over the old one and run
+`install.bat` again.
+
 On Linux the service runs as the owner of the configuration file. Run the setup as a normal user; if installing the
 service needs administrator rights, it shows the `sudo` command to run.
 

@@ -16,10 +16,17 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
-RAW_TIMEOUT = 15
+RAW_TIMEOUT = 15  # to connect
+RAW_STALLED = 30  # the printer takes nothing more: no paper, paused...
+RAW_CHUNK = 16 * 1024
+RAW_GOODBYE = 3  # how long to wait for the printer to close the connection after the last byte
+PDF_TIMEOUT = 120
+PDF_MAX_TIMEOUT = 480  # less than the 10 minutes after which Odoo takes the job as lost
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # Windows: programs would flash a console on the screen
 
 
 class PrintError(Exception):
@@ -94,10 +101,33 @@ def send_raw(key: str, data: bytes, timeout: float = RAW_TIMEOUT, copies: int = 
         raise PrintError(f"Cannot reach {host}:{port}: {exc}") from exc
     try:
         with conn:
+            # In small pieces with a small buffer. Windows would otherwise take the whole document at once and call it
+            # sent, and the time limit would be for all of it instead of for a printer that stopped reading.
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, RAW_CHUNK * 4)
+            conn.settimeout(max(timeout, RAW_STALLED))
+            view = memoryview(data)
             for _copy in range(copies):  # one by one, instead of building all of them in memory
-                conn.sendall(data)
+                for start in range(0, len(view), RAW_CHUNK):
+                    conn.sendall(view[start : start + RAW_CHUNK])
+            _say_goodbye(conn)
     except OSError as exc:
         raise PrintError(f"The connection with {host}:{port} was lost while printing: {exc}", uncertain=True) from exc
+
+
+def _say_goodbye(conn: socket.socket) -> None:
+    """Wait a moment for the printer to close: if it breaks the connection instead, the last part did not arrive.
+
+    A printer that says nothing is fine: many only close when the labels are out.
+    """
+    conn.shutdown(socket.SHUT_WR)
+    deadline = time.monotonic() + RAW_GOODBYE
+    while (left := deadline - time.monotonic()) > 0:
+        conn.settimeout(left)
+        try:
+            if not conn.recv(4096):
+                return
+        except TimeoutError:
+            return
 
 
 def list_system_printers() -> list[Printer]:
@@ -136,7 +166,7 @@ def print_pdf(
     """
     suffix = document_suffix(data)
     if sys.platform == "win32":
-        _print_pdf_windows(key, data, suffix, sumatra_settings(settings, copies, duplex, paper_bin))
+        _print_pdf_windows(key, data, suffix, sumatra_settings(settings, copies, duplex, paper_bin), copies)
     else:
         _print_pdf_cups(key, data, title, copies, duplex, paper_bin)
 
@@ -236,6 +266,7 @@ def _list_windows() -> list[Printer]:
             capture_output=True,
             timeout=30,
             check=False,
+            creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise PrintError(f"Windows did not list its printers: {exc}") from exc
@@ -279,7 +310,12 @@ def sumatra_command(sumatra: str, printer: str, path: str, settings: str) -> lis
     return [sumatra, "-print-to", printer, "-print-settings", settings, "-silent", "-exit-on-print", path]
 
 
-def _print_pdf_windows(key: str, data: bytes, suffix: str, settings: str) -> None:
+def pdf_timeout(size: int, copies: int = 1) -> int:
+    """Long documents take their time, above all with slow drivers: stopping one half way wastes paper."""
+    return min(PDF_TIMEOUT + 60 * (size // 1_000_000) + 5 * copies, PDF_MAX_TIMEOUT)
+
+
+def _print_pdf_windows(key: str, data: bytes, suffix: str, settings: str, copies: int = 1) -> None:
     sumatra = find_sumatra()
     if not sumatra:
         raise PrintError("SumatraPDF not found: put SumatraPDF.exe in the agent's bin folder or set SUMATRA_PDF")
@@ -287,17 +323,20 @@ def _print_pdf_windows(key: str, data: bytes, suffix: str, settings: str) -> Non
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+        timeout = pdf_timeout(len(data), copies)
         try:
             res = subprocess.run(
-                sumatra_command(sumatra, key, path, settings), capture_output=True, timeout=120, check=False
+                sumatra_command(sumatra, key, path, settings), capture_output=True, timeout=timeout, check=False
             )
         except subprocess.TimeoutExpired as exc:
-            raise PrintError("SumatraPDF did not finish in 2 minutes", uncertain=True) from exc
+            raise PrintError(f"SumatraPDF did not finish in {timeout} seconds", uncertain=True) from exc
         if res.returncode:
             if not _is_installed(key):
                 raise PrintError(f"Printer {key!r} is not installed on this computer (or the agent cannot see it)")
+            # It does not say how far it got: some pages may already be on their way to the printer.
             raise PrintError(
-                f"SumatraPDF could not print (exit code {res.returncode}): check the printer and its driver"
+                f"SumatraPDF could not print (exit code {res.returncode}): check the printer and its driver",
+                uncertain=True,
             )
     finally:
         # Windows refuses to delete a file that is still open (e.g. by an antivirus). It has been printed: failing

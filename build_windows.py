@@ -18,9 +18,9 @@ import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PYTHON_VERSION = "3.12.10"
+PYTHON_VERSION = "3.13.15"
 # Published by python.org next to the zip (.spdx.json); change both together.
-PYTHON_SHA256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
+PYTHON_SHA256 = "d1f04d990aee1253d8569e8e5104e30fa9f5fa830899f14843448872d936a2cf"
 PYTHON_URL = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip"
 # SumatraPDF 3.6.1 64-bit portable, signed by its author (Krzysztof Kowalczyk).
 SUMATRA_SHA256 = "719f689b34f47be8ca105ce8484948474dafde0e106bab599e4a89326070c3d0"
@@ -41,6 +41,9 @@ README = """Direct Print agent for Odoo
 Before unzipping: right-click the zip > Properties > tick "Unblock" > OK.
 Windows then won't warn about files downloaded from the internet (the agent is not code-signed).
 
+To update, first close the agent if it is running (run.bat --uninstall-service stops it), then unzip over the
+same folder and run install.bat again.
+
 1. Unzip this folder somewhere permanent, e.g. C:\\DirectPrint
 2. In Odoo: Settings > Technical > Direct Print > Agents > New > Generate pairing code
 3. Double-click install.bat and follow the questions.
@@ -55,8 +58,10 @@ def download(url: str, target: Path) -> None:
     if target.exists():
         return
     print(f"Downloading {url}")
-    with urllib.request.urlopen(url, timeout=120) as response, target.open("wb") as out:  # noqa: S310 - fixed https URL
+    partial = target.with_suffix(".part")  # an interrupted download must not stay as the good one
+    with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as out:  # noqa: S310 - fixed https URL
         shutil.copyfileobj(response, out)
+    partial.replace(target)
 
 
 def check(path: Path, sha256: str) -> None:

@@ -55,6 +55,8 @@ class TestSetup(unittest.TestCase):
                 "raw_printers": {"Zebra": "tcp://192.168.1.50"},
             },
         )
+        self.assertEqual(saved[0]["token"], "1.token", "saved as soon as it is paired")
+        self.assertNotIn("raw_printers", saved[0])
         self.assertEqual(installed, [Path("agent.json")])
 
 

@@ -87,6 +87,7 @@ class Agent:
         self._system: list[backends.Printer] | None = None  # last list read from this computer
         self._next_report: float = 0
         self._warned_version = ""
+        self._failures = False  # in the last batch
 
     # --- printers ---
 
@@ -199,10 +200,12 @@ class Agent:
         if time.monotonic() >= self._next_report:
             self.report_printers()
         jobs = self.client.fetch_jobs()
+        self._failures = False
         problem = None
         for job in jobs:
             # Odoo has already handed over the whole batch, so all of it is printed even if Odoo stops answering.
             result = self.process(job)
+            self._failures |= not result.ok
             self._outbox.append(PendingResult(int(job["id"]), str(job.get("delivery") or ""), result))
             if problem is None:
                 try:
@@ -256,8 +259,8 @@ class Agent:
             try:
                 handled = self.run_once()
                 backoff = POLL_SECONDS
-                if handled:
-                    continue  # there may be more waiting
+                if handled and not self._failures:
+                    continue  # there may be more waiting; after a failure, give the printer a moment
             except OdooError as exc:
                 if exc.status == 401:
                     _logger.error("Odoo rejected the token: generate a pairing code and pair the agent again")

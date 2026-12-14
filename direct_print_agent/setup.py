@@ -52,6 +52,7 @@ def run(
     else:
         config.pop("db", None)
     config["paired_with"] = server_of(config)
+    save(config_path, config)  # now: the token of before no longer works, and the window may be closed half way
 
     while _yes("Add a network label printer (ZPL, port 9100)?", ask, default=False):
         name = _ask("  Name", ask)

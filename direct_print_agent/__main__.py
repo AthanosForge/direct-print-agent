@@ -52,11 +52,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
     setup_logging(args.config.with_suffix(".log") if args.service else None, args.verbose)
+    if not args.service:
+        return run(parser, args, argv)
+    try:
+        return run(parser, args, argv)
+    except Exception:  # nobody sees the screen of a service
+        _logger.exception("The agent stopped")
+        return 1
 
+
+def run(parser: argparse.ArgumentParser, args: argparse.Namespace, argv: list[str] | None) -> int:
     if args.uninstall_service:
         return _service_action(service.uninstall)
 
-    config = load_config(args.config)
+    try:
+        config = load_config(args.config)
+    except ValueError as exc:
+        _logger.error("%s cannot be read: %s", args.config, exc)
+        if not (args.setup or args.pair):
+            _logger.error("Correct it, or pair the agent again")
+            return 1
+        broken = args.config.with_name(args.config.name + ".broken")
+        os.replace(args.config, broken)
+        _logger.warning("Starting a new one; the old one is now %s", broken)
+        config = {}
     if args.setup or (not argv_given(argv) and not config and sys.stdin and sys.stdin.isatty()):
         return setup.run(config, args.config, save_config)
     for item in args.raw:
