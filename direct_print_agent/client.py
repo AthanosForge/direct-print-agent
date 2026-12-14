@@ -123,17 +123,20 @@ class OdooClient:
         those jobs over again: it had already marked them as sent."""
         poll = uuid.uuid4().hex
         try:
-            answer = self._post("/direct_print/agent/jobs", {"poll": poll, "lost": self._lost})
+            jobs = self._post("/direct_print/agent/jobs", {"poll": poll, "lost": self._lost}).get("jobs")
+            if not isinstance(jobs, list):  # e.g. an empty answer: it may have had jobs
+                raise OdooError("The answer of Odoo is not complete")
         except OdooError as exc:
             if exc.status not in (401, 429):  # those are refusals: no job was handed over
                 self._lost = [*self._lost, poll][-MAX_LOST:]
             raise
         self._lost = []
-        return answer.get("jobs") or []
+        return jobs
 
     def send_result(self, job_id: int, ok: bool, error: str = "", delivery: str = "", uncertain: bool = False) -> None:
         """`delivery` is the one that came with the job: Odoo ignores the answer to an older one."""
         data = {"ok": ok, "error": error[:500], "uncertain": uncertain}
         if delivery:
             data["delivery"] = delivery
-        self._post(f"/direct_print/agent/jobs/{int(job_id)}/result", data)
+        if self._post(f"/direct_print/agent/jobs/{int(job_id)}/result", data).get("ok") is not True:
+            raise OdooError("Odoo did not confirm that it has the result")

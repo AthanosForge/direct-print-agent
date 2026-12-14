@@ -72,6 +72,40 @@ class TestResults(AgentCase):
         self.assertEqual([r[0] for r in client.results], [1, 2, 3], "the rest are confirmed as soon as it is back")
         self.assertEqual(len(self.printed), 3)
 
+    def test_results_odoo_does_not_take_are_not_sent_all_the_time(self):
+        tries = []
+
+        class Broken(FakeClient):
+            def send_result(self, job_id, ok, error="", delivery="", uncertain=False):
+                tries.append(job_id)
+                raise OdooError("bad gateway", 502)
+
+        client = Broken([])
+        agent = self.make(client)
+        for number in range(10):
+            client.jobs = [named(number)]
+            agent.run_once()
+        self.assertEqual(tries, list(range(10)), "once each: the next time, in a few seconds")
+        for number in range(10, 30):
+            client.jobs = [named(number)]
+            with contextlib.suppress(OdooError):
+                agent.run_once()
+        self.assertEqual(len(self.printed), 20, "nothing else is printed until Odoo takes them")
+
+    def test_new_settings_are_used_with_a_queue_that_never_ends(self):
+        client, other = FakeClient([]), FakeClient([])
+        client.fetch_jobs = lambda: [named(len(self.printed))]
+
+        def fetch():
+            raise KeyboardInterrupt
+
+        other.fetch_jobs = fetch
+        changes = [None, None, Settings(other)]
+        agent = self.make(client, reload=lambda: changes.pop(0))
+        with self.assertRaises(KeyboardInterrupt):
+            agent.run_forever()
+        self.assertEqual(len(self.printed), 3)
+
     def test_results_go_before_new_jobs(self):
         client = FlakyClient([named(1)], [OdooError("slow", 429, 5), OdooError("slow", 429, 5)])
         agent = self.make(client)
@@ -88,6 +122,9 @@ class TestResults(AgentCase):
         with self.assertLogs("direct_print_agent.agent", "WARNING"):
             agent.run_once()
         agent.run_once()
+        self.assertEqual([r[0] for r in client.results], [3], "not yet: it is tried again in a few seconds")
+        with patch("direct_print_agent.agent.time.monotonic", return_value=time.monotonic() + 10):
+            agent.run_once()
         self.assertEqual(sorted(r[0] for r in client.results), [2, 3])
 
     def test_revoked_token_stops_the_batch(self):
@@ -314,7 +351,8 @@ class TestUrl(unittest.TestCase):
         self.assertEqual([path for path, _token in seen], ["/direct_print/agent/jobs"])
 
     def test_lost_answers_are_asked_again(self):
-        sent, answers = [], [b'{"jobs": [{"id"', http.client.IncompleteRead(b"x", 5), b'{"jobs": []}', b"{}"]
+        sent, answers = [], [b'{"jobs": [{"id"', http.client.IncompleteRead(b"x", 5), b"", b"{}"]
+        answers += [b'{"jobs": []}', b'{"jobs": []}']
 
         def opener(req, timeout):
             sent.append(json.loads(req.data))
@@ -324,15 +362,20 @@ class TestUrl(unittest.TestCase):
             return io.BytesIO(answer)
 
         client = OdooClient("https://x.com", "7.a", opener=opener)
-        for _try in range(2):
+        for _try in range(4):
             with self.assertRaises(OdooError):
                 client.fetch_jobs()
         again = OdooClient("https://x.com", "7.b", opener=opener)
         again.take_over(client)  # paired again meanwhile
         again.fetch_jobs()
         again.fetch_jobs()
-        self.assertEqual(sent[2]["lost"], [sent[0]["poll"], sent[1]["poll"]])
-        self.assertEqual(sent[3]["lost"], [])
+        self.assertEqual(sent[4]["lost"], [request["poll"] for request in sent[:4]])
+        self.assertEqual(sent[5]["lost"], [])
+
+    def test_a_result_needs_a_confirmation(self):
+        client = OdooClient("https://x.com", "7.a", opener=lambda req, timeout: io.BytesIO(b"{}"))
+        with self.assertRaises(OdooError):
+            client.send_result(1, True)
 
     def test_other_servers_are_explained(self):
         class Page(io.BytesIO):

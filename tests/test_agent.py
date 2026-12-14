@@ -177,7 +177,7 @@ class TestClient(unittest.TestCase):
 
         def opener(req, timeout):
             seen.append(req.get_header("X-odoo-database"))
-            return FakeResponse(b"{}")
+            return FakeResponse(b'{"jobs": []}')
 
         OdooClient("https://odoo.example.com", "t", opener=opener, database="prod").fetch_jobs()
         OdooClient("https://odoo.example.com", "t", opener=opener).fetch_jobs()

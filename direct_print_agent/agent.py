@@ -33,6 +33,7 @@ UNAUTHORIZED_RETRY = 300
 CONFIG_CHECK = 5  # while waiting, look this often whether the agent has been paired again
 REMEMBER_JOBS = 500
 MAX_COPIES = 100
+MAX_PENDING = 20  # results Odoo does not take: with more, stop asking for jobs until it does
 KEEP_RESULT = 1800  # stop insisting on a result Odoo answers with an error page; it marks the job by itself
 REFUSED = {400, 404, 409, 410, 413, 422}  # Odoo does not want this result, now or later (e.g. the job was deleted)
 
@@ -50,6 +51,8 @@ class PendingResult:
     delivery: str
     result: Result
     since: float = field(default_factory=time.monotonic)
+    tries: int = 0
+    next_try: float = 0
 
 
 @dataclass
@@ -177,6 +180,9 @@ class Agent:
         waiting, self._outbox = self._outbox, []
         for index, item in enumerate(waiting):
             result = item.result
+            if time.monotonic() < item.next_try:
+                self._outbox.append(item)
+                continue
             try:
                 self.client.send_result(
                     item.job_id, result.ok, result.error, delivery=item.delivery, uncertain=result.uncertain
@@ -187,6 +193,8 @@ class Agent:
                 elif exc.status is not None and exc.status >= 500:
                     # It may be this one job: keep it, but let the others through.
                     if time.monotonic() - item.since < KEEP_RESULT:
+                        item.next_try = time.monotonic() + min(POLL_SECONDS * 2**item.tries, MAX_BACKOFF)
+                        item.tries += 1
                         self._outbox.append(item)
                     else:
                         _logger.error("Giving up on the result of job %s: %s", item.job_id, exc)
@@ -197,6 +205,8 @@ class Agent:
     def run_once(self) -> int:
         """One poll. Returns how many jobs were handled."""
         self._send_results()
+        if len(self._outbox) >= MAX_PENDING:
+            raise OdooError("Odoo does not take the results of the last jobs: waiting before printing more")
         if time.monotonic() >= self._next_report:
             self.report_printers()
         jobs = self.client.fetch_jobs()
@@ -260,6 +270,7 @@ class Agent:
                 handled = self.run_once()
                 backoff = POLL_SECONDS
                 if handled and not self._failures:
+                    self._reloaded()  # with a queue that never ends there is no waiting to look at it
                     continue  # there may be more waiting; after a failure, give the printer a moment
             except OdooError as exc:
                 if exc.status == 401:
