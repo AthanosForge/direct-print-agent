@@ -1,5 +1,6 @@
 """What must hold when something fails: the network, Odoo, the printer, Windows or CUPS, or the settings."""
 
+import base64
 import contextlib
 import http.client
 import http.server
@@ -10,6 +11,7 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -50,7 +52,7 @@ class AgentCase(unittest.TestCase):
             "raw_printers": [ZEBRA],
             "list_system": lambda: [LASER],
             "print_pdf": lambda key, data, title, **kw: self.printed.append(title),
-            "send_raw": lambda key, data, copies=1: self.printed.append(key),
+            "send_raw": lambda key, data, **kw: self.printed.append(key),
             "raw_status": lambda key: "ready",
         }
         return Agent(client, **{**values, **kw})
@@ -337,6 +339,136 @@ class TestInventory(AgentCase):
         self.assertEqual((self.printed, len(calls)), (["doc1"], 1))
 
 
+class Odoo(Batches):
+    """Takes jobs as lost after 10 minutes without news, like Odoo."""
+
+    def __init__(self, jobs, clock):
+        super().__init__(jobs)
+        self.clock, self.heard, self.waiting = clock, clock[0], [job["delivery"] for job in jobs]
+        self.asked = 0
+
+    def _news(self):
+        if self.clock[0] - self.heard > 600:
+            self.waiting = []
+        self.heard = self.clock[0]
+
+    def send_progress(self, job_id, delivery):
+        self.asked += 1
+        self._news()
+        return {"ok": True, "ignored": delivery not in self.waiting, "valid": list(self.waiting)}
+
+    def send_result(self, job_id, ok, error="", delivery="", uncertain=False):
+        self._news()
+        ignored = delivery not in self.waiting
+        self.waiting = [other for other in self.waiting if other != delivery]
+        self.results.append((job_id, ok, uncertain, ignored))
+        return {"ok": True, "ignored": ignored, "valid": list(self.waiting)}
+
+
+class TestLongJob(AgentCase):
+    """A printer can take longer than what Odoo waits: both copies would come out if the user prints it again."""
+
+    def setUp(self):
+        self.now = [1000.0]
+        self.sent = []
+        patcher = patch("direct_print_agent.agent.time", monotonic=lambda: self.now[0], time=lambda: self.now[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _run(self, client, seconds=16, pieces=48):
+        """A label printer that needs `seconds` for each piece of the document."""
+
+        def sendall(chunk):
+            self.now[0] += seconds
+            self.sent.append(len(chunk))
+
+        content = base64.b64encode(b"x" * printers.RAW_CHUNK * pieces).decode()
+        client.jobs[0].update(format="raw", printer=ZEBRA.key, content=content)
+        agent = self.make(client, send_raw=printers.send_raw)
+        with (
+            patch.object(printers.socket, "create_connection") as connect,
+            patch.object(printers, "_say_goodbye"),
+            contextlib.suppress(OdooError),
+        ):
+            connect.return_value.__enter__.return_value = connect.return_value
+            connect.return_value.sendall.side_effect = sendall
+            agent.run_once()
+        return agent
+
+    def test_odoo_knows_that_it_goes_on(self):
+        client = Odoo([named(1), named(2)], self.now)
+        self._run(client)
+        self.assertEqual(len(self.sent), 48)
+        self.assertEqual(client.results, [(1, True, False, False), (2, True, False, False)])
+        self.assertLess(client.asked, 14, "once a minute")
+
+    def test_it_stops_when_odoo_took_it_as_lost(self):
+        client = Odoo([named(1)], self.now)
+        news = client._news
+
+        def lost():
+            news()
+            if self.now[0] > 1300:
+                client.waiting = []
+
+        client._news = lost
+        with self.assertLogs("direct_print_agent.agent", "WARNING"):
+            self._run(client)
+        self.assertLess(len(self.sent), 24)
+        self.assertEqual(client.results, [(1, False, True, True)], "part of it may be on paper")
+
+    def test_it_stops_by_itself_without_odoo(self):
+        """No connection, or a module that does not answer this."""
+        for problem in (OdooError("down"), OdooError("Odoo answered 404", 404), None):
+            self.sent.clear()
+            client = Odoo([named(1), named(2)], self.now)
+            answer = {"side_effect": problem} if problem else {"return_value": {"ok": True}}
+            start = self.now[0]
+            with (
+                patch.object(client, "send_progress", **answer),
+                self.assertLogs("direct_print_agent.agent", "WARNING"),
+            ):
+                self._run(client)
+            self.assertLess(self.now[0] - start, 600, "before Odoo says that it was lost")
+            self.assertEqual(client.results[0], (1, False, True, False))
+
+    def test_another_one_is_not_started_without_time_to_finish(self):
+        client = Odoo([named(1), named(2)], self.now)
+        client.send_progress = FakeClient([]).send_progress
+        agent = self.make(client)
+
+        def slow(key, data, title, **kw):
+            self.printed.append(title)
+            self.now[0] += 400
+
+        agent._print_pdf = slow
+        client.send_result = lambda *a, **k: (_ for _ in ()).throw(OdooError("down"))
+        with self.assertLogs("direct_print_agent.agent", "WARNING"), self.assertRaises(OdooError):
+            agent.run_once()
+        self.assertEqual(self.printed, ["doc1"])
+        self.assertFalse(agent._outbox[1].result.uncertain)
+
+
+class TestWatched(unittest.TestCase):
+    """The program that prints PDF documents."""
+
+    def test_exit_code(self):
+        self.assertEqual(printers._run_watched([sys.executable, "-c", "raise SystemExit(3)"], 30, printers.go_on), 3)
+
+    def test_it_is_stopped(self):
+        def stop():
+            raise printers.PrintError("not ours", uncertain=True)
+
+        forever = [sys.executable, "-c", "import time; time.sleep(60)"]
+        started = time.monotonic()
+        with patch.object(printers, "WATCH_SECONDS", 0.2):
+            with self.assertRaises(printers.PrintError):
+                printers._run_watched(forever, 30, stop)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                printers._run_watched(forever, 0.5, printers.go_on)
+        self.assertLess(time.monotonic() - started, 20)
+
+
 class TestUncertain(unittest.TestCase):
     def test_connection_lost_while_printing(self):
         """Once connected, some labels may be on paper: it must not be repeated by itself."""
@@ -454,6 +586,7 @@ class TestUrl(unittest.TestCase):
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))  # else Windows may reset the connection
                 seen.append((self.path, self.headers.get("Authorization")))
                 self.send_response(302)
                 self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")

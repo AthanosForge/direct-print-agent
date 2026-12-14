@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,7 +26,8 @@ RAW_STALLED = 30  # the printer takes nothing more: no paper, paused...
 RAW_CHUNK = 16 * 1024
 RAW_GOODBYE = 3  # how long to wait for the printer to close the connection after the last byte
 PDF_TIMEOUT = 120
-PDF_MAX_TIMEOUT = 480  # less than the 10 minutes after which Odoo takes the job as lost
+PDF_MAX_TIMEOUT = 480
+WATCH_SECONDS = 5  # while a program prints, look this often whether the job is still ours
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # Windows: programs would flash a console on the screen
 
 
@@ -93,7 +95,13 @@ def parse_raw_address(key: str) -> tuple[str, int]:
     return host.strip("[]"), int(port)
 
 
-def send_raw(key: str, data: bytes, timeout: float = RAW_TIMEOUT, copies: int = 1) -> None:
+def go_on() -> None:
+    """What the backends call while they print. The agent gives one that raises PrintError to stop them."""
+
+
+def send_raw(
+    key: str, data: bytes, timeout: float = RAW_TIMEOUT, copies: int = 1, check: Callable[[], None] = go_on
+) -> None:
     host, port = parse_raw_address(key)
     try:
         conn = socket.create_connection((host, port), timeout=timeout)
@@ -108,6 +116,7 @@ def send_raw(key: str, data: bytes, timeout: float = RAW_TIMEOUT, copies: int = 
             view = memoryview(data)
             for _copy in range(copies):  # one by one, instead of building all of them in memory
                 for start in range(0, len(view), RAW_CHUNK):
+                    check()
                     conn.sendall(view[start : start + RAW_CHUNK])
             _say_goodbye(conn)
     except OSError as exc:
@@ -159,6 +168,7 @@ def print_pdf(
     copies: int = 1,
     duplex: bool = False,
     paper_bin: str = "",
+    check: Callable[[], None] = go_on,
 ) -> None:
     """Print a PDF (or an image) on a system printer.
 
@@ -166,7 +176,7 @@ def print_pdf(
     """
     suffix = document_suffix(data)
     if sys.platform == "win32":
-        _print_pdf_windows(key, data, suffix, sumatra_settings(settings, copies, duplex, paper_bin), copies)
+        _print_pdf_windows(key, data, suffix, sumatra_settings(settings, copies, duplex, paper_bin), copies, check)
     else:
         _print_pdf_cups(key, data, title, copies, duplex, paper_bin)
 
@@ -316,7 +326,28 @@ def pdf_timeout(size: int, copies: int = 1) -> int:
     return min(PDF_TIMEOUT + 60 * (size // 1_000_000) + 5 * copies, PDF_MAX_TIMEOUT)
 
 
-def _print_pdf_windows(key: str, data: bytes, suffix: str, settings: str, copies: int = 1) -> None:
+def _run_watched(command: list[str], timeout: float, check: Callable[[], None]) -> int:
+    """Run a program to its end and return its exit code. It is stopped if it takes too long or `check` raises."""
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            try:
+                return process.wait(max(min(left, WATCH_SECONDS), 0))
+            except subprocess.TimeoutExpired:
+                if left <= WATCH_SECONDS:
+                    raise
+            check()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def _print_pdf_windows(
+    key: str, data: bytes, suffix: str, settings: str, copies: int = 1, check: Callable[[], None] = go_on
+) -> None:
     sumatra = find_sumatra()
     if not sumatra:
         raise PrintError("SumatraPDF not found: put SumatraPDF.exe in the agent's bin folder or set SUMATRA_PDF")
@@ -326,17 +357,15 @@ def _print_pdf_windows(key: str, data: bytes, suffix: str, settings: str, copies
             fh.write(data)
         timeout = pdf_timeout(len(data), copies)
         try:
-            res = subprocess.run(
-                sumatra_command(sumatra, key, path, settings), capture_output=True, timeout=timeout, check=False
-            )
+            code = _run_watched(sumatra_command(sumatra, key, path, settings), timeout, check)
         except subprocess.TimeoutExpired as exc:
             raise PrintError(f"SumatraPDF did not finish in {timeout} seconds", uncertain=True) from exc
-        if res.returncode:
+        if code:
             if not _is_installed(key):
                 raise PrintError(f"Printer {key!r} is not installed on this computer (or the agent cannot see it)")
             # It does not say how far it got: some pages may already be on their way to the printer.
             raise PrintError(
-                f"SumatraPDF could not print (exit code {res.returncode}): check the printer and its driver",
+                f"SumatraPDF could not print (exit code {code}): check the printer and its driver",
                 uncertain=True,
             )
     finally:

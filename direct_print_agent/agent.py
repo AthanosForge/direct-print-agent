@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import logging
 import time
 from collections import OrderedDict
@@ -35,7 +36,9 @@ REMEMBER_JOBS = 500
 MAX_COPIES = 100
 MAX_PENDING = 20  # results Odoo does not take: with more, stop asking for jobs until it does
 KEEP_RESULT = 1800  # stop insisting on a result Odoo answers with an error page; it marks the job by itself
-LEASE = 480  # without news from Odoo for this long, print nothing else: after 10 minutes it takes the jobs as lost
+LEASE = 480  # without news from Odoo for this long, stop printing: after 10 minutes it takes the jobs as lost
+LEASE_TO_START = 360  # the same, to start another one: so that there is time to finish it
+RENEW = 60  # while something prints, tell Odoo this often
 REFUSED = {400, 404, 409, 410, 413, 422}  # Odoo does not want this result, now or later (e.g. the job was deleted)
 
 
@@ -111,6 +114,7 @@ class Agent:
         self._failures = False  # in the last batch
         self._batch: set[str] = set()  # deliveries of the last batch that Odoo has not taken back
         self._heard = Moment()  # when Odoo last said that the batch is ours
+        self._next_renewal: float = 0
 
     # --- printers ---
 
@@ -185,9 +189,10 @@ class Agent:
                 raise backends.PrintError("The document is empty")
             copies = min(max(int(job.get("copies") or 1), 1), MAX_COPIES)
             key, kind = str(job["printer"]), str(job.get("format"))
+            check = functools.partial(self._keep, job_id, str(job.get("delivery") or ""))
             self._check_destination(key, kind)
             if kind == "raw":
-                self._send_raw(key, data, copies=copies)  # ZPL: the same labels again, one connection
+                self._send_raw(key, data, copies=copies, check=check)  # ZPL: the same labels again, one connection
             else:
                 self._print_pdf(
                     key,
@@ -197,6 +202,7 @@ class Agent:
                     copies=copies,
                     duplex=bool(job.get("duplex")),
                     paper_bin=str(job.get("paper_bin") or ""),
+                    check=check,
                 )
         except (backends.PrintError, ValueError, KeyError) as exc:
             _logger.warning("Job %s failed: %s", job_id, exc)
@@ -248,15 +254,42 @@ class Agent:
         if not answer.get("ignored"):
             self._heard = asked
 
+    def _renew(self, job_id: int, delivery: str) -> None:
+        """Tell Odoo, now and then, that this batch is still being printed. Without an answer, nothing changes."""
+        if self._heard.age() < RENEW or time.monotonic() < self._next_renewal:
+            return
+        self._next_renewal = time.monotonic() + RENEW
+        asked = Moment()
+        try:
+            answer = self.client.send_progress(job_id, delivery)
+        except OdooError as exc:  # no connection, or an older module that does not know this request
+            _logger.debug("Odoo did not hear that job %s is still printing: %s", job_id, exc)
+            return
+        if isinstance(answer.get("valid"), list):
+            self._confirmed(delivery, answer, asked)
+
+    def _keep(self, job_id: int, delivery: str) -> None:
+        """Called while a job prints. Raises PrintError if it must stop: Odoo has told the user that it was lost, or is
+        about to, and a second copy may come out."""
+        if not delivery:
+            return
+        self._renew(job_id, delivery)
+        if delivery not in self._batch:
+            raise backends.PrintError("Stopped: Odoo had already taken it as lost", uncertain=True)
+        if self._heard.age() > LEASE:
+            raise backends.PrintError("Stopped: too long without an answer from Odoo", uncertain=True)
+
     def _still_ours(self, job: dict, delivery: str) -> Result | None:
         """None if it can be printed, else what to tell Odoo. If the batch took too long, Odoo has told the user that
         it was lost and they may have printed it again."""
         if not delivery or delivery in self._done:
             return None
+        if delivery in self._batch:
+            self._renew(int(job["id"]), delivery)
         if delivery not in self._batch:
             _logger.warning("Job %s is not printed: Odoo no longer expects it from this delivery", job["id"])
             return Result(False, "Not printed: it was taken as lost before its turn")
-        if self._heard.age() > LEASE:
+        if self._heard.age() > LEASE_TO_START:
             _logger.warning("Job %s is not printed: too long without confirming it with Odoo", job["id"])
             return Result(False, "Not printed: too long without an answer from Odoo")
         return None

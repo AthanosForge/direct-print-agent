@@ -17,6 +17,8 @@ sends it to the right printer.
 - **No double prints:** every handover is confirmed by its own number. If the connection with a printer is lost half
   way, the job is marked as failed for you to check the paper, instead of being repeated. If a batch takes so long that
   Odoo has given it up (e.g. the computer was asleep), the rest of it is not printed.
+- **Long jobs:** while something prints, the agent tells Odoo every minute. If Odoo had already given it up as lost, or does
+  not answer for 8 minutes, the agent stops, as somebody may have printed it again.
 - **No dependencies:** Python 3.10+ standard library only.
 
 It works with Direct Print on Odoo 18, 19 and 20. The Odoo module is sold on the Odoo Apps Store; this agent is free

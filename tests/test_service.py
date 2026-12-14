@@ -143,8 +143,8 @@ class TestPdf(unittest.TestCase):
             None,
             raw_printers=[printers.Printer("tcp://x", "Zebra", "raw")],
             list_system=lambda: [printers.Printer("HP", "HP", "pdf")],
-            send_raw=lambda key, data, copies=1: sent.append((data, copies)),
-            print_pdf=lambda key, data, title, **kw: printed.append(kw),
+            send_raw=lambda key, data, copies, **kw: sent.append((data, copies)),
+            print_pdf=lambda key, data, title, check, **kw: printed.append(kw),
         )
         agent.process(
             {
@@ -181,18 +181,14 @@ class TestPdf(unittest.TestCase):
     def test_windows_print_runs_sumatra_with_a_temp_file(self):
         seen = {}
 
-        def fake_run(args, **kw):
+        def fake_run(args, *_rest):
             seen["args"] = args
             seen["content"] = Path(args[-1]).read_bytes()
-
-            class Res:
-                returncode = 0
-
-            return Res()
+            return 0
 
         with (
             patch.object(printers, "find_sumatra", return_value="S.exe"),
-            patch.object(printers.subprocess, "run", fake_run),
+            patch.object(printers, "_run_watched", fake_run),
         ):
             printers.print_pdf("Laser", b"\x89PNG fake", settings="fit")
         self.assertEqual(seen["args"][:6], ["S.exe", "-print-to", "Laser", "-print-settings", "fit", "-silent"])
@@ -202,12 +198,9 @@ class TestPdf(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows only")
     def test_windows_missing_printer_has_a_clear_error(self):
-        class Res:
-            returncode = 1
-
         with (
             patch.object(printers, "find_sumatra", return_value="S.exe"),
-            patch.object(printers.subprocess, "run", lambda *a, **k: Res()),
+            patch.object(printers, "_run_watched", return_value=1),
             patch.object(printers, "_list_windows", return_value=[printers.Printer("Laser", "Laser", "pdf")]),
         ):
             with self.assertRaisesRegex(printers.PrintError, "not installed"):

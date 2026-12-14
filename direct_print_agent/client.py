@@ -159,6 +159,10 @@ class OdooClient:
         self._lost = []
         return jobs
 
+    def send_progress(self, job_id: int, delivery: str) -> dict:
+        """Tell Odoo that this job is still being printed. "valid" has its delivery if the agent may go on."""
+        return self._post(f"/direct_print/agent/jobs/{int(job_id)}/progress", {"delivery": delivery})
+
     def send_result(self, job_id: int, ok: bool, error: str = "", delivery: str = "", uncertain: bool = False) -> dict:
         """`delivery` is the one that came with the job: Odoo ignores the answer to an older one.
 
