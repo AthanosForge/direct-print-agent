@@ -32,7 +32,7 @@ def run(
     install: Callable[..., str] = service.install,
 ) -> int:
     say(f"Direct Print agent {__version__} - setup")
-    say("In Odoo: Settings > Technical > Direct Print > Agents > New > Generate pairing code.\n")
+    say("In Odoo: Direct Print > Agents > New > Generate pairing code.\n")
     while True:
         url = _ask("Odoo address (https://...)", ask, config.get("url", ""))
         db = _ask("Database (leave empty unless the server hosts several)", ask, config.get("db", ""))

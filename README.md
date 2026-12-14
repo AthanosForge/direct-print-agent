@@ -30,7 +30,7 @@ SumatraPDF: nothing else to install.
 1. Before unzipping: right-click the zip › **Properties** › tick **Unblock** › OK. The agent is not code-signed, and
    this stops Windows from warning about files downloaded from the internet.
 2. Unzip it in a permanent folder, e.g. `C:\DirectPrint`.
-3. In Odoo: **Settings › Technical › Direct Print › Agents › New › Generate pairing code**.
+3. In Odoo: **Direct Print › Agents › New › Generate pairing code**.
 4. Double-click `install.bat` and answer the questions (Odoo address, database if you have several, the code).
 
 **Linux:** Python 3.10+ and CUPS. Clone or download this repository and run `python3 run_agent.py --setup`.

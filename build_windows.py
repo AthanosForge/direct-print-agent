@@ -45,7 +45,7 @@ To update, first close the agent if it is running (run.bat --uninstall-service s
 same folder and run install.bat again.
 
 1. Unzip this folder somewhere permanent, e.g. C:\\DirectPrint
-2. In Odoo: Settings > Technical > Direct Print > Agents > New > Generate pairing code
+2. In Odoo: Direct Print > Agents > New > Generate pairing code
 3. Double-click install.bat and follow the questions.
 
 run.bat --list   shows the printers this computer can offer.
