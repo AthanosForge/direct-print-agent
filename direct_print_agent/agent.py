@@ -117,6 +117,7 @@ class Agent:
         self._batch: set[str] = set()  # deliveries of the last batch that Odoo has not taken back
         self._heard = Moment()  # when Odoo last said that the batch is ours
         self._next_renewal: float = 0
+        self._revoked = False  # Odoo refused the token while this batch was being printed
 
     # --- printers ---
 
@@ -264,7 +265,13 @@ class Agent:
         asked = Moment()
         try:
             answer = self.client.send_progress(job_id, delivery)
-        except OdooError as exc:  # no connection, or an older module that does not know this request
+        except OdooError as exc:
+            if exc.status == 401:  # not a failed connection: nothing else may be printed with this access
+                _logger.error("Odoo rejected the token: nothing else of this batch is printed")
+                self._revoked = True
+                self._batch.clear()
+                return
+            # No connection, or an older module that does not know this request.
             _logger.debug("Odoo did not hear that job %s is still printing: %s", job_id, exc)
             return
         if isinstance(answer.get("valid"), list):
@@ -276,6 +283,8 @@ class Agent:
         if not delivery:
             return
         self._renew(job_id, delivery)
+        if self._revoked:
+            raise backends.PrintError("Stopped: the access of this agent was revoked", uncertain=True)
         if delivery not in self._batch:
             raise backends.PrintError("Stopped: Odoo had already taken it as lost", uncertain=True)
         if self._heard.age() > LEASE:
@@ -288,6 +297,8 @@ class Agent:
             return None
         if delivery in self._batch:
             self._renew(int(job["id"]), delivery)
+        if self._revoked:
+            return Result(False, "Not printed: the access of this agent was revoked")
         if delivery not in self._batch:
             _logger.warning("Job %s is not printed: Odoo no longer expects it from this delivery", job["id"])
             return Result(False, "Not printed: it was taken as lost before its turn")
@@ -308,6 +319,7 @@ class Agent:
         self._heard = asked
         self._batch = {str(job.get("delivery") or "") for job in jobs}
         self._failures = False
+        self._revoked = False
         problem = None
         for job in jobs:
             # Odoo has already handed over the whole batch, so it is printed even if Odoo stops answering for a while.

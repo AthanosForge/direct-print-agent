@@ -419,6 +419,49 @@ class TestLongJob(AgentCase):
         self.assertLess(len(self.sent), 24)
         self.assertEqual(client.results, [(1, False, True, True)], "part of it may be on paper")
 
+    def test_nothing_more_is_printed_once_revoked(self):
+        for wait, sent in ((70, 0), (0, 4)):  # before it starts, and half way
+            self.sent.clear()
+            client = Odoo([named(1), named(2)], self.now)
+            fetch, refused = client.fetch_jobs, OdooError("Odoo answered 401", 401)
+
+            def slow_answer(fetch=fetch, wait=wait):
+                jobs = fetch()
+                self.now[0] += wait
+                return jobs
+
+            with (
+                patch.object(client, "fetch_jobs", slow_answer),
+                patch.object(client, "send_progress", side_effect=refused) as asked,
+                patch.object(client, "send_result", side_effect=refused),
+                self.assertLogs("direct_print_agent.agent", "ERROR"),
+            ):
+                agent = self._run(client, pieces=10)
+            asked.assert_called_once()
+            self.assertEqual((len(self.sent), self.printed), (sent, []))
+            (pending,) = agent._outbox
+            self.assertEqual((pending.result.ok, pending.result.uncertain), (False, bool(sent)))
+
+    def test_revoked_after_the_connection_was_lost(self):
+        """The results do not get through either, so it is the next document that finds out."""
+        client = Odoo([named(1), named(2), named(3)], self.now)
+        agent = self.make(client)
+
+        def slow(key, data, title, **kw):
+            self.printed.append(title)
+            self.now[0] += 70
+
+        agent._print_pdf = slow
+        with (
+            patch.object(client, "send_result", side_effect=OdooError("down")),
+            patch.object(client, "send_progress", side_effect=OdooError("Odoo answered 401", 401)),
+            self.assertLogs("direct_print_agent.agent", "ERROR"),
+            self.assertRaises(OdooError),
+        ):
+            agent.run_once()
+        self.assertEqual(self.printed, ["doc1"])
+        self.assertEqual([item.result.ok for item in agent._outbox], [True, False, False])
+
     def test_it_stops_by_itself_without_odoo(self):
         """No connection, or a module that does not answer this."""
         for problem in (OdooError("down"), OdooError("Odoo answered 404", 404), None):
