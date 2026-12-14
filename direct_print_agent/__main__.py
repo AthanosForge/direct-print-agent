@@ -6,7 +6,6 @@ python -m direct_print_agent --install-service    (starts it with the computer)
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import socket
@@ -14,31 +13,16 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from . import __version__, secret, service, setup
+from . import __version__, service, setup
 from .agent import Agent
-from .client import OdooClient
-from .printers import Printer, parse_raw_address
+from .client import OdooClient, OdooError
+from .config import load_config, paired, save_config, server_of, settings_from, watch
+from .printers import PrintError, parse_raw_address
 
 DEFAULT_CONFIG = Path(os.environ.get("DIRECT_PRINT_CONFIG", Path.home() / ".direct_print_agent.json"))
 
 
 _logger = logging.getLogger("direct_print_agent")
-
-
-def load_config(path: Path) -> dict:
-    config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    if config.get("token_dpapi"):
-        config["token"] = secret.unprotect(config.pop("token_dpapi"))
-    return config
-
-
-def save_config(path: Path, config: dict) -> None:
-    stored = dict(config)
-    if stored.get("token") and secret.available():
-        stored["token_dpapi"] = secret.protect(stored.pop("token"))  # never in clear text on Windows
-    path.write_text(json.dumps(stored, indent=2), encoding="utf-8")
-    if os.name != "nt":
-        path.chmod(0o600)  # it holds the token
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -77,50 +61,78 @@ def main(argv: list[str] | None = None) -> int:
         return setup.run(config, args.config, save_config)
     for item in args.raw:
         name, _sep, key = item.partition("=")
-        parse_raw_address(key)  # validate early
+        try:
+            parse_raw_address(key)  # validate early
+        except PrintError as exc:
+            parser.error(str(exc))
         config.setdefault("raw_printers", {})[name] = key
     if args.url:
         config["url"] = args.url
-    if args.db:
+    if args.db is not None:
         config["db"] = args.db
     if args.pdf_settings:
         config["pdf_settings"] = args.pdf_settings
-    raw = [Printer(key=key, name=name, kind="raw") for name, key in config.get("raw_printers", {}).items()]
 
     if args.list:
-        for p in Agent(OdooClient(config.get("url") or "http://localhost"), raw).printers(check_raw=True):
-            print(f"{p.kind:4} {p.status:8} {p.name}  ({p.key})")
-        return 0
+        return list_printers(config)
     if not config.get("url"):
         if args.service:
             _logger.error("No configuration in %s: pair the agent first", args.config)
             return 1
         parser.error("--url is required the first time")
     if args.pair:
-        client = OdooClient(config["url"], database=config.get("db"))
-        config["token"] = client.pair(args.pair, socket.gethostname(), __version__)
-        _logger.info("Paired with %s", config["url"])
-    if not args.service:
-        save_config(args.config, config)
+        try:
+            client = OdooClient(config["url"], database=config.get("db"))
+            config["token"] = client.pair(args.pair, socket.gethostname(), __version__)
+        except (ValueError, OdooError) as exc:
+            print(f"Could not pair: {exc}", file=sys.stderr)
+            return 1
+        config["paired_with"] = server_of(config)
+        _logger.info("Paired with %s", client.base_url)
     if not config.get("token"):
         if args.service:
             _logger.error("Not paired: generate a code in Odoo and run with --pair CODE")
             return 1
         parser.error("not paired yet: generate a code in Odoo and run with --pair CODE")
+    if not paired(config):
+        # Nothing is saved and nothing is sent: the token belongs to the other server.
+        message = (
+            f"this agent is paired with {config['paired_with'].get('url')}: to use another server or database, "
+            "generate a code in that Odoo and run with --url URL --pair CODE"
+        )
+        if args.service:
+            _logger.error("Not starting: %s", message)
+            return 1
+        parser.error(message)
+    if not args.service:
+        save_config(args.config, config)
     if args.install_service:
         return _service_action(service.install, args.config, args.at_startup)
 
-    agent = Agent(
-        OdooClient(config["url"], config["token"], database=config.get("db")),
-        raw,
-        pdf_settings=config.get("pdf_settings") or "noscale",
-    )
-    _logger.info("Agent %s starting, %s printers", __version__, len(agent.printers()))
+    settings = settings_from(config)
+    agent = Agent(settings.client, settings.raw_printers, pdf_settings=settings.pdf_settings, reload=watch(args.config))
+    # Without listing the printers here: if that failed, the service would stop before its recovery loop.
+    _logger.info("Agent %s starting", __version__)
     try:
         agent.run_forever(stop_on_unauthorized=not args.service)
     except KeyboardInterrupt:
         return 0
+    except OdooError:  # already explained in the log
+        return 1
     return 1
+
+
+def list_printers(config: dict) -> int:
+    raw = settings_from({**config, "url": "http://localhost"}).raw_printers
+    agent = Agent(OdooClient("http://localhost"), raw)
+    try:
+        printers = agent.printers(check_raw=True)
+    except PrintError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    for p in printers:
+        print(f"{p.kind:4} {p.status:8} {p.name}  ({p.key})")
+    return 0
 
 
 def argv_given(argv: list[str] | None) -> bool:
@@ -146,8 +158,6 @@ def _service_action(action, *args) -> int:
         print(action(*args))
     except service.ServiceError as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        if sys.platform != "win32":
-            print("Run it with sudo.", file=sys.stderr)
         return 1
     return 0
 

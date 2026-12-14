@@ -10,7 +10,12 @@ sends it to the right printer.
 - **Only outgoing connections:** no ports to open in your router or firewall.
 - **Office printers** (PDF and images): through the Windows spooler with SumatraPDF, or CUPS on Linux.
 - **Label printers** (ZPL, Zebra and compatible): straight to port 9100 on the network.
-- **Paired once** with a one-time code from Odoo; the token it gets is stored encrypted on Windows.
+- **Paired once** with a one-time code from Odoo; the token it gets is stored encrypted on Windows, is only sent to
+  the Odoo it was paired with, and never follows a redirect.
+- **Only prints where it offered to:** the printers of this computer and the label printers you set up here, whatever
+  address Odoo asks for.
+- **No double prints:** every handover is confirmed by its own number. If the connection with a printer is lost half
+  way, the job is marked as failed for you to check the paper, instead of being repeated.
 - **No dependencies:** Python 3.10+ standard library only.
 
 It works with Direct Print on Odoo 18, 19 and 20. The Odoo module is sold on the Odoo Apps Store; this agent is free
@@ -42,6 +47,16 @@ The full user guide, in English and Spanish: [athanosforge.com](https://athanosf
 | `run.bat --install-service [--at-startup]` | Start with the user's session (or with Windows, as SYSTEM); a `systemd` unit on Linux |
 | `run.bat --uninstall-service` | Stop starting automatically |
 
+To pair it again, or with another Odoo or database, generate a new code and run
+`run.bat --url https://... --pair CODE` (or `--setup`). If the agent is running as a service it picks up the change by
+itself. Changing `--url` or `--db` without a code is refused.
+
+With `--at-startup` the agent runs as SYSTEM, so only administrators should be able to change its folder: the Windows
+bundle sets those permissions on its own folder when it installs the service.
+
+On Linux the service runs as the owner of the configuration file. Run the setup as a normal user; if installing the
+service needs administrator rights, it shows the `sudo` command to run.
+
 The configuration is kept in `~/.direct_print_agent.json` (`%USERPROFILE%` on Windows) and the log next to it.
 
 ## Development
@@ -51,6 +66,8 @@ python -m unittest discover -s tests -t .
 ruff check . && ruff format --check .
 python build_windows.py      # -> dist/direct-print-agent-<version>-win64.zip (put SumatraPDF.exe in bin/ first)
 ```
+
+The build only accepts the exact Python and SumatraPDF files whose SHA-256 is in `build_windows.py`.
 
 ## Support
 

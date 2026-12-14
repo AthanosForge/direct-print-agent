@@ -1,14 +1,18 @@
 import base64
 import os
+import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 from direct_print_agent import printers, service
 from direct_print_agent.__main__ import main
 from direct_print_agent.agent import UNAUTHORIZED_RETRY, Agent
 from direct_print_agent.client import OdooError
+
+TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
 
 class Stop(Exception):
@@ -19,7 +23,7 @@ class FailingClient:
     def __init__(self, errors):
         self.errors = list(errors)
 
-    def send_printers(self, printers, version=""):
+    def send_printers(self, printers, version="", complete=True):
         pass
 
     def fetch_jobs(self):
@@ -60,12 +64,14 @@ class TestRunForever(unittest.TestCase):
         def crash(*args, **kw):
             raise OSError("spooler stopped")
 
-        agent = Agent(None, list_system=list, print_pdf=crash)
-        ok, error = agent.process(
+        laser = printers.Printer("x", "x", "pdf")
+        agent = Agent(None, list_system=lambda: [laser], print_pdf=crash)
+        result = agent.process(
             {"id": 1, "format": "pdf", "printer": "x", "content": base64.b64encode(b"%PDF").decode()}
         )
-        self.assertFalse(ok)
-        self.assertIn("spooler stopped", error)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.uncertain)
+        self.assertIn("spooler stopped", result.error)
 
 
 class TestPdf(unittest.TestCase):
@@ -100,7 +106,9 @@ class TestPdf(unittest.TestCase):
             [("HP", "ready"), ("Zebra", "paper"), ("Old", "offline"), ("X", "error")],
         )
         self.assertEqual(printers.parse_windows_printers('{"n":"Solo","s":"Paused"}')[0].status, "paused")
-        self.assertEqual(printers.parse_windows_printers(""), [])
+        self.assertEqual(printers.parse_windows_printers("[]"), [])
+        with self.assertRaises(printers.PrintError):  # an empty answer is a failure, not «no printers»
+            printers.parse_windows_printers("")
 
     def test_raw_printer_status(self):
         import socket
@@ -125,6 +133,7 @@ class TestPdf(unittest.TestCase):
     def test_paper_tray_options(self):
         self.assertEqual(printers.sumatra_settings("noscale", paper_bin="Tray 2"), "noscale,bin=Tray 2")
         self.assertIn("InputSlot=Tray2", printers.cups_command("HP", "x", paper_bin="Tray2")[-2])
+        self.assertEqual(printers.sumatra_settings("fit", paper_bin="Alimentación"), "fit,bin=Alimentación")
         with self.assertRaises(printers.PrintError):
             printers.sumatra_settings("noscale", paper_bin="Tray,3x")
 
@@ -132,8 +141,9 @@ class TestPdf(unittest.TestCase):
         sent, printed = [], []
         agent = Agent(
             None,
-            list_system=list,
-            send_raw=lambda key, data: sent.append(data),
+            raw_printers=[printers.Printer("tcp://x", "Zebra", "raw")],
+            list_system=lambda: [printers.Printer("HP", "HP", "pdf")],
+            send_raw=lambda key, data, copies=1: sent.append((data, copies)),
             print_pdf=lambda key, data, title, **kw: printed.append(kw),
         )
         agent.process(
@@ -155,7 +165,7 @@ class TestPdf(unittest.TestCase):
                 "content": base64.b64encode(b"%PDF").decode(),
             }
         )
-        self.assertEqual(sent, [b"^XA^XZ" * 3])
+        self.assertEqual(sent, [(b"^XA^XZ", 3)])
         self.assertEqual(printed, [{"settings": "noscale", "copies": 2, "duplex": True, "paper_bin": ""}])
 
     def test_find_sumatra_from_environment(self):
@@ -209,7 +219,7 @@ class TestPdf(unittest.TestCase):
 class TestSecret(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows only")
     def test_token_is_encrypted_in_the_config_file(self):
-        from direct_print_agent.__main__ import load_config, save_config
+        from direct_print_agent.config import load_config, save_config
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "agent.json"
@@ -221,23 +231,69 @@ class TestSecret(unittest.TestCase):
 
 
 class TestService(unittest.TestCase):
-    def test_task_command_and_modes(self):
-        cmd = service.task_command(r"C:\Py\pythonw.exe", Path(r"C:\Users\x\agent.json"), Path(r"C:\a\run_agent.py"))
-        self.assertEqual(cmd, r'"C:\Py\pythonw.exe" "C:\a\run_agent.py" --service --config "C:\Users\x\agent.json"')
-        logon = service.schtasks_create_args(cmd)
-        self.assertEqual(logon[-4:], ["/SC", "ONLOGON", "/RL", "LIMITED"])
-        startup = service.schtasks_create_args(cmd, at_startup=True)
-        self.assertEqual(startup[-4:], ["/SC", "ONSTART", "/RU", "SYSTEM"])
+    def _task(self, **kw):
+        xml = service.task_xml(
+            r"C:\Py & co\pythonw.exe", Path(r"C:\Users\x\agent.json"), launcher=Path(r"C:\a b\run_agent.py"), **kw
+        )
+        root = ElementTree.fromstring(xml.split("?>", 1)[1])  # noqa: S314 - written by us
+        return lambda path: root.find("/".join(f"{{{TASK_NS}}}{part}" for part in path.split("/")))
 
-    def test_task_command_too_long(self):
-        with self.assertRaises(service.ServiceError):
-            service.task_command("p" * 200, Path("c" * 100))
+    def test_task_runs_without_limits(self):
+        find = self._task(user=r"PC\ana")
+        self.assertEqual(find("Settings/ExecutionTimeLimit").text, "PT0S", "Windows stops a task after 3 days")
+        self.assertEqual(find("Settings/DisallowStartIfOnBatteries").text, "false")
+        self.assertEqual(find("Settings/StopIfGoingOnBatteries").text, "false")
+        self.assertEqual(find("Actions/Exec/Command").text, r"C:\Py & co\pythonw.exe")
+        self.assertEqual(
+            find("Actions/Exec/Arguments").text,
+            r'"C:\a b\run_agent.py" --service --config "C:\Users\x\agent.json"',
+        )
+        self.assertEqual(find("Triggers/LogonTrigger/UserId").text, r"PC\ana")
+        self.assertEqual(find("Principals/Principal/RunLevel").text, "LeastPrivilege")
+
+    def test_task_at_startup_is_system(self):
+        find = self._task(at_startup=True)
+        self.assertIsNotNone(find("Triggers/BootTrigger"))
+        self.assertIsNone(find("Triggers/LogonTrigger"))
+        self.assertEqual(find("Principals/Principal/UserId").text, "S-1-5-18")
+
+    def test_system_only_runs_what_administrators_can_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, ran = Path(tmp).resolve(), []
+            with (
+                patch.object(service, "LAUNCHER", folder / "run_agent.py"),
+                patch.object(service, "_run", lambda args: ran.append(args) or ""),
+            ):
+                with patch.object(service, "windowless_python", lambda: str(folder / "python" / "pythonw.exe")):
+                    service._install_windows(folder / "c.json", at_startup=True)
+                self.assertEqual([a[0] for a in ran], ["icacls", "icacls", "schtasks", "schtasks"])
+                self.assertIn("/inheritance:r", ran[0])
+                ran.clear()
+                # A Python installed elsewhere, or a normal user task: no folder permissions are touched.
+                with patch.object(service, "windowless_python", lambda: sys.executable):
+                    service._install_windows(folder / "c.json", at_startup=True)
+                    service._install_windows(folder / "c.json", at_startup=False)
+                self.assertEqual({a[0] for a in ran}, {"schtasks"})
 
     def test_systemd_unit(self):
-        unit = service.systemd_unit("/usr/bin/python3", Path("/etc/dp.json"), "printer", Path("/opt/a/run_agent.py"))
-        self.assertIn("ExecStart=/usr/bin/python3 /opt/a/run_agent.py --service --config /etc/dp.json", unit)
+        unit = service.systemd_unit(
+            "/usr/bin/python3", PurePosixPath("/home/a b/100%$x.json"), "printer", PurePosixPath("/opt/a/run_agent.py")
+        )
+        self.assertIn(
+            'ExecStart="/usr/bin/python3" "/opt/a/run_agent.py" --service --config "/home/a b/100%%$$x.json"', unit
+        )
         self.assertIn("Restart=always", unit)
         self.assertIn("User=printer", unit)
+
+    def test_linux_install_explains_the_command_to_run(self):
+        config, unit = unittest.mock.Mock(), unittest.mock.Mock()
+        config.owner.return_value = "ana"
+        unit.write_text.side_effect = PermissionError
+        with patch.object(service, "UNIT_PATH", unit), self.assertRaisesRegex(service.ServiceError, "sudo .*--install"):
+            service._install_linux(config)
+        config.owner.side_effect = FileNotFoundError
+        with self.assertRaisesRegex(service.ServiceError, "pair the agent first"):
+            service._install_linux(config)
 
     def test_service_mode_without_pairing_logs_and_exits(self):
         with tempfile.TemporaryDirectory() as tmp:

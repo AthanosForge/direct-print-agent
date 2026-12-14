@@ -51,6 +51,7 @@ class TestSetup(unittest.TestCase):
                 "url": "https://odoo.example.com",
                 "token": "1.token",
                 "db": "prod",
+                "paired_with": {"url": "https://odoo.example.com", "db": "prod"},
                 "raw_printers": {"Zebra": "tcp://192.168.1.50"},
             },
         )

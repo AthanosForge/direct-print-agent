@@ -9,6 +9,7 @@ from pathlib import Path
 from . import __version__, service
 from .agent import Agent
 from .client import OdooClient, OdooError
+from .config import server_of
 from .printers import Printer, PrintError, parse_raw_address
 
 
@@ -45,11 +46,12 @@ def run(
         except OdooError as exc:
             hint = "the code is wrong or expired" if exc.status == 401 else str(exc)
             say(f"  Could not pair: {hint}. Try again.\n")
-    config.update({"url": url, "token": token})
+    config.update({"url": client.base_url, "token": token})
     if db:
         config["db"] = db
     else:
         config.pop("db", None)
+    config["paired_with"] = server_of(config)
 
     while _yes("Add a network label printer (ZPL, port 9100)?", ask, default=False):
         name = _ask("  Name", ask)
@@ -64,10 +66,14 @@ def run(
     save(config_path, config)
 
     raw = [Printer(key=k, name=n, kind="raw") for n, k in config.get("raw_printers", {}).items()]
-    printers = Agent(OdooClient(url, token, database=db or None), raw).printers(check_raw=True)
-    say("\nPrinters this agent will offer to Odoo:")
-    for printer in printers:
-        say(f"  - {printer.name} ({printer.status})")
+    try:
+        printers = Agent(client, raw).printers(check_raw=True)
+    except PrintError as exc:
+        say(f"\n{exc}")  # the agent keeps trying when it runs
+    else:
+        say("\nPrinters this agent will offer to Odoo:")
+        for printer in printers:
+            say(f"  - {printer.name} ({printer.status})")
 
     if _yes("\nStart the agent automatically with this computer?", ask):
         try:

@@ -17,8 +17,9 @@ class FakeClient:
         self.printers = None
         self.latest = ""
 
-    def send_printers(self, printers, version=""):
+    def send_printers(self, printers, version="", complete=True):
         self.printers = printers
+        self.complete = complete
         self.version = version
         return self.latest
 
@@ -26,7 +27,7 @@ class FakeClient:
         jobs, self.jobs = self.jobs, []
         return jobs
 
-    def send_result(self, job_id, ok, error=""):
+    def send_result(self, job_id, ok, error="", delivery="", uncertain=False):
         self.results.append((job_id, ok, error))
 
 
@@ -49,7 +50,7 @@ class TestAgent(unittest.TestCase):
             raw_printers=[printers.Printer("tcp://10.0.0.5:9100", "Zebra", "raw")],
             list_system=lambda: [printers.Printer("laser", "Laser", "pdf")],
             print_pdf=lambda key, data, title, **kw: self.printed.append(("pdf", key, data)),
-            send_raw=lambda key, data: self.printed.append(("raw", key, data)),
+            send_raw=lambda key, data, copies=1: self.printed.append(("raw", key, data)),
             raw_status=lambda key: "offline",
             **kw,
         )

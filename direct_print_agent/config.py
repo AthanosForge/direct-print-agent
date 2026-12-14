@@ -1,0 +1,91 @@
+"""The agent's configuration file: server, token and label printers."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+
+from . import secret
+from .agent import Settings
+from .client import OdooClient, clean_url
+from .printers import Printer
+
+
+def server_of(config: dict) -> dict:
+    """The Odoo a configuration points to. A token is only good for the one it was paired with."""
+    try:
+        url = clean_url(config.get("url") or "")
+    except ValueError:
+        url = ""
+    return {"url": url, "db": config.get("db") or ""}
+
+
+def load_config(path: Path) -> dict:
+    config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if config.get("token_dpapi"):
+        config["token"] = secret.unprotect(config.pop("token_dpapi"))
+    if config.get("token"):
+        config.setdefault("paired_with", server_of(config))  # configurations from before 0.3.0
+    return config
+
+
+def paired(config: dict) -> bool:
+    """Whether the token may be used: it must never be sent to a server it was not created for."""
+    return bool(config.get("token")) and config.get("paired_with") == server_of(config)
+
+
+def save_config(path: Path, config: dict) -> None:
+    stored = dict(config)
+    if stored.get("token") and secret.available():
+        stored["token_dpapi"] = secret.protect(stored.pop("token"))  # never in clear text on Windows
+    # In one step, so a running service never reads half a file; private from the start, since it holds the token.
+    fd, temporary = tempfile.mkstemp(dir=path.resolve().parent, prefix=path.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(stored, fh, indent=2)
+        if path.exists() and hasattr(os, "chown"):  # keep the owner: the Linux service runs as them
+            os.chown(temporary, path.stat().st_uid, path.stat().st_gid)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def settings_from(config: dict) -> Settings:
+    return Settings(
+        client=OdooClient(config["url"], config.get("token") if paired(config) else None, database=config.get("db")),
+        raw_printers=[
+            Printer(key=key, name=name, kind="raw") for name, key in (config.get("raw_printers") or {}).items()
+        ],
+        pdf_settings=config.get("pdf_settings") or "noscale",
+    )
+
+
+def watch(path: Path) -> Callable[[], Settings | None]:
+    """A function that returns the new settings when the file changes, and None otherwise."""
+
+    def stamp() -> tuple[int, int] | None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
+
+    last = stamp()
+
+    def reload() -> Settings | None:
+        nonlocal last
+        now = stamp()
+        if now is None or now == last:
+            return None
+        last = now
+        try:
+            config = load_config(path)
+            return settings_from(config) if paired(config) else None
+        except (OSError, ValueError, KeyError):  # edited by hand and not valid yet: keep the current settings
+            return None
+
+    return reload

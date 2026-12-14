@@ -2,8 +2,9 @@
 
     python build_windows.py            -> dist/direct-print-agent-<version>-win64.zip
 
-The zip holds the official embeddable Python from python.org, the agent, SumatraPDF (from bin/, if present)
-and an install.bat that runs the guided setup. It is not code-signed.
+The zip holds the official embeddable Python from python.org, the agent, SumatraPDF (from bin/) and an
+install.bat that runs the guided setup. It is not code-signed. Both programs must be exactly the ones
+below: customers run them, so the build stops if a file is missing or is not the expected one.
 """
 
 from __future__ import annotations
@@ -17,8 +18,12 @@ import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PYTHON_VERSION = "3.12.8"
+PYTHON_VERSION = "3.12.10"
+# Published by python.org next to the zip (.spdx.json); change both together.
+PYTHON_SHA256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
 PYTHON_URL = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip"
+# SumatraPDF 3.6.1 64-bit portable, signed by its author (Krzysztof Kowalczyk).
+SUMATRA_SHA256 = "719f689b34f47be8ca105ce8484948474dafde0e106bab599e4a89326070c3d0"
 
 INSTALL_BAT = r"""@echo off
 rem Direct Print agent - guided setup (pairs with Odoo and can start the agent with Windows)
@@ -54,6 +59,14 @@ def download(url: str, target: Path) -> None:
         shutil.copyfileobj(response, out)
 
 
+def check(path: Path, sha256: str) -> None:
+    if not path.exists():
+        raise SystemExit(f"{path} is missing: the bundle would not print. Nothing was built.")
+    found = hashlib.sha256(path.read_bytes()).hexdigest()
+    if found != sha256:
+        raise SystemExit(f"{path} is not the expected file (sha256 {found}). Nothing was built.")
+
+
 def build(out_dir: Path, cache: Path) -> Path:
     sys.path.insert(0, str(HERE))
     from direct_print_agent import __version__
@@ -61,7 +74,9 @@ def build(out_dir: Path, cache: Path) -> Path:
     cache.mkdir(parents=True, exist_ok=True)
     python_zip = cache / Path(PYTHON_URL).name
     download(PYTHON_URL, python_zip)
-    print(f"python embeddable sha256 {hashlib.sha256(python_zip.read_bytes()).hexdigest()}")
+    check(python_zip, PYTHON_SHA256)
+    sumatra = HERE / "bin" / "SumatraPDF.exe"
+    check(sumatra, SUMATRA_SHA256)
 
     stage = out_dir / f"direct-print-agent-{__version__}"
     if stage.exists():
@@ -86,17 +101,13 @@ def build(out_dir: Path, cache: Path) -> Path:
     (licenses / "python.txt").write_text(
         "Python is distributed under the PSF License: https://docs.python.org/3/license.html\n", encoding="utf-8"
     )
-    sumatra = HERE / "bin" / "SumatraPDF.exe"
-    if sumatra.exists():
-        (stage / "bin").mkdir()
-        shutil.copy2(sumatra, stage / "bin" / "SumatraPDF.exe")
-        (licenses / "sumatrapdf.txt").write_text(
-            "SumatraPDF is distributed under the GPLv3; source: https://github.com/sumatrapdfreader/sumatrapdf\n"
-            "It runs as a separate program; the agent only starts it to print.\n",
-            encoding="utf-8",
-        )
-    else:
-        print("warning: bin/SumatraPDF.exe not found, the bundle will not print PDFs")
+    (stage / "bin").mkdir()
+    shutil.copy2(sumatra, stage / "bin" / "SumatraPDF.exe")
+    (licenses / "sumatrapdf.txt").write_text(
+        "SumatraPDF is distributed under the GPLv3; source: https://github.com/sumatrapdfreader/sumatrapdf\n"
+        "It runs as a separate program; the agent only starts it to print.\n",
+        encoding="utf-8",
+    )
 
     zip_path = out_dir / f"{stage.name}-win64.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:

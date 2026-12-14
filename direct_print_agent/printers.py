@@ -7,8 +7,10 @@ Two kinds of printers:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -21,7 +23,11 @@ RAW_TIMEOUT = 15
 
 
 class PrintError(Exception):
-    pass
+    """`uncertain`: it failed once the printer may already have part of the document."""
+
+    def __init__(self, message: str, uncertain: bool = False):
+        super().__init__(message)
+        self.uncertain = uncertain
 
 
 @dataclass(frozen=True)
@@ -80,16 +86,23 @@ def parse_raw_address(key: str) -> tuple[str, int]:
     return host.strip("[]"), int(port)
 
 
-def send_raw(key: str, data: bytes, timeout: float = RAW_TIMEOUT) -> None:
+def send_raw(key: str, data: bytes, timeout: float = RAW_TIMEOUT, copies: int = 1) -> None:
     host, port = parse_raw_address(key)
     try:
-        with socket.create_connection((host, port), timeout=timeout) as conn:
-            conn.sendall(data)
+        conn = socket.create_connection((host, port), timeout=timeout)
     except OSError as exc:
         raise PrintError(f"Cannot reach {host}:{port}: {exc}") from exc
+    try:
+        with conn:
+            for _copy in range(copies):  # one by one, instead of building all of them in memory
+                conn.sendall(data)
+    except OSError as exc:
+        raise PrintError(f"The connection with {host}:{port} was lost while printing: {exc}", uncertain=True) from exc
 
 
 def list_system_printers() -> list[Printer]:
+    """Printers installed in this computer. Raises PrintError if they cannot be read: it is not the same as
+    having none."""
     if sys.platform == "win32":
         return _list_windows()
     return _list_cups()
@@ -128,13 +141,13 @@ def print_pdf(
         _print_pdf_cups(key, data, title, copies, duplex, paper_bin)
 
 
-PAPER_BIN_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .-_")
+PAPER_BIN_RE = re.compile(r"^[\w .\-]{1,64}$")  # the same rule as Odoo: drivers have names like "Alimentación"
 
 
 def safe_paper_bin(paper_bin: str) -> str:
     """Odoo validates tray names; check again, since they end up in a command line."""
     paper_bin = (paper_bin or "").strip()
-    if len(paper_bin) > 64 or not set(paper_bin) <= PAPER_BIN_CHARS:
+    if paper_bin and not PAPER_BIN_RE.match(paper_bin):
         raise PrintError(f"Invalid paper tray {paper_bin!r}")
     return paper_bin
 
@@ -165,10 +178,15 @@ def cups_command(key: str, title: str, copies: int = 1, duplex: bool = False, pa
 def _list_cups() -> list[Printer]:
     if not shutil.which("lpstat"):
         return []
-    out = subprocess.run(
-        ["lpstat", "-p"], capture_output=True, text=True, timeout=10, check=False, env={**os.environ, "LC_ALL": "C"}
-    ).stdout
-    return parse_lpstat(out)
+    try:
+        res = subprocess.run(
+            ["lpstat", "-p"], capture_output=True, text=True, timeout=10, check=False, env={**os.environ, "LC_ALL": "C"}
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PrintError(f"CUPS does not answer: {exc}") from exc
+    if res.returncode and "No destinations added" not in res.stderr:
+        raise PrintError(f"CUPS does not answer: {res.stderr.strip() or res.returncode}")
+    return parse_lpstat(res.stdout)
 
 
 def parse_lpstat(out: str) -> list[Printer]:
@@ -193,9 +211,11 @@ def parse_lpstat(out: str) -> list[Printer]:
 def _print_pdf_cups(
     key: str, data: bytes, title: str, copies: int = 1, duplex: bool = False, paper_bin: str = ""
 ) -> None:
-    res = subprocess.run(
-        cups_command(key, title, copies, duplex, paper_bin), input=data, capture_output=True, timeout=60, check=False
-    )
+    command = cups_command(key, title, copies, duplex, paper_bin)
+    try:
+        res = subprocess.run(command, input=data, capture_output=True, timeout=60, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise PrintError("CUPS did not take the document in 1 minute", uncertain=True) from exc
     if res.returncode:
         raise PrintError(res.stderr.decode(errors="replace").strip() or "lp failed")
 
@@ -204,30 +224,32 @@ def _print_pdf_cups(
 
 
 def _list_windows() -> list[Printer]:
-    res = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
-            "@(Get-Printer | ForEach-Object { @{n=$_.Name; s=[string]$_.PrinterStatus} }) | ConvertTo-Json -Compress",
-        ],
-        capture_output=True,
-        timeout=30,
-        check=False,
+    # -InputObject, so that no printers is "[]" and an empty answer can only be a failure.
+    command = (
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "$p = @(Get-Printer | ForEach-Object { @{n=$_.Name; s=[string]$_.PrinterStatus} }); "
+        "ConvertTo-Json -Compress -InputObject $p"
     )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PrintError(f"Windows did not list its printers: {exc}") from exc
+    if res.returncode:
+        detail = res.stderr.decode("utf-8", errors="replace").strip()
+        raise PrintError(f"Windows did not list its printers: {detail[:300] or res.returncode}")
     return parse_windows_printers(res.stdout.decode("utf-8", errors="replace"))
 
 
 def parse_windows_printers(out: str) -> list[Printer]:
-    out = out.strip()
-    if not out:
-        return []
     try:
-        data = json.loads(out)
-    except ValueError:
-        return []
+        data = json.loads(out.strip())
+    except ValueError as exc:
+        raise PrintError("Windows did not list its printers: unexpected answer") from exc
     if isinstance(data, dict):
         data = [data]
     return [
@@ -270,12 +292,22 @@ def _print_pdf_windows(key: str, data: bytes, suffix: str, settings: str) -> Non
                 sumatra_command(sumatra, key, path, settings), capture_output=True, timeout=120, check=False
             )
         except subprocess.TimeoutExpired as exc:
-            raise PrintError("SumatraPDF did not finish in 2 minutes") from exc
+            raise PrintError("SumatraPDF did not finish in 2 minutes", uncertain=True) from exc
         if res.returncode:
-            if key not in {p.key for p in _list_windows()}:
+            if not _is_installed(key):
                 raise PrintError(f"Printer {key!r} is not installed on this computer (or the agent cannot see it)")
             raise PrintError(
                 f"SumatraPDF could not print (exit code {res.returncode}): check the printer and its driver"
             )
     finally:
-        os.unlink(path)
+        # Windows refuses to delete a file that is still open (e.g. by an antivirus). It has been printed: failing
+        # now would print it again.
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
+def _is_installed(key: str) -> bool:
+    try:
+        return key in {p.key for p in _list_windows()}
+    except PrintError:
+        return True  # unknown: do not blame the name

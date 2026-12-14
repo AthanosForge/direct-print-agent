@@ -1,0 +1,388 @@
+"""What must hold when something fails: the network, Odoo, the printer, Windows or CUPS, or the settings."""
+
+import contextlib
+import http.server
+import io
+import json
+import logging
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from direct_print_agent import printers
+from direct_print_agent.__main__ import main
+from direct_print_agent.agent import Agent, Settings
+from direct_print_agent.client import OdooClient, OdooError, clean_url
+from direct_print_agent.config import load_config, paired, save_config, watch
+
+from .test_agent import FakeClient, job
+
+LASER = printers.Printer("laser", "Laser", "pdf")
+ZEBRA = printers.Printer("tcp://10.0.0.5:9100", "Zebra", "raw")
+
+
+class FlakyClient(FakeClient):
+    """Fails with the given errors, in order, when a result is sent."""
+
+    identity = ("https://a", None, "1")
+
+    def __init__(self, jobs, errors=()):
+        super().__init__(jobs)
+        self.errors = list(errors)
+
+    def send_result(self, job_id, ok, error="", delivery="", uncertain=False):
+        problem = self.errors.pop(0) if self.errors else None
+        if problem:
+            raise problem
+        self.results.append((job_id, ok, delivery, uncertain))
+
+
+class AgentCase(unittest.TestCase):
+    def make(self, client, **kw):
+        self.printed = []
+        values = {
+            "raw_printers": [ZEBRA],
+            "list_system": lambda: [LASER],
+            "print_pdf": lambda key, data, title, **kw: self.printed.append(title),
+            "send_raw": lambda key, data, copies=1: self.printed.append(key),
+            "raw_status": lambda key: "ready",
+        }
+        return Agent(client, **{**values, **kw})
+
+
+def named(job_id, **vals):
+    return {**job(job_id), "name": f"doc{job_id}", "delivery": f"d{job_id}", **vals}
+
+
+class TestResults(AgentCase):
+    def test_batch_is_printed_and_confirmed_when_odoo_stops_answering(self):
+        client = FlakyClient([named(1), named(2), named(3)], [None, OdooError("down")])
+        agent = self.make(client)
+        with self.assertRaises(OdooError):
+            agent.run_once()
+        self.assertEqual(self.printed, ["doc1", "doc2", "doc3"], "Odoo had already handed over the three")
+        self.assertEqual([r[0] for r in client.results], [1])
+        agent.run_once()
+        self.assertEqual([r[0] for r in client.results], [1, 2, 3], "the rest are confirmed as soon as it is back")
+        self.assertEqual(len(self.printed), 3)
+
+    def test_results_go_before_new_jobs(self):
+        client = FlakyClient([named(1)], [OdooError("slow", 429, 5), OdooError("slow", 429, 5)])
+        agent = self.make(client)
+        with self.assertRaises(OdooError):
+            agent.run_once()
+        client.jobs = [named(2)]
+        with self.assertRaises(OdooError):
+            agent.run_once()
+        self.assertEqual(self.printed, ["doc1"], "no more jobs until Odoo knows about the first")
+
+    def test_refused_result_is_dropped_and_a_broken_one_does_not_block(self):
+        client = FlakyClient([named(1), named(2), named(3)], [OdooError("gone", 404), OdooError("bug", 500)])
+        agent = self.make(client)
+        with self.assertLogs("direct_print_agent.agent", "WARNING"):
+            agent.run_once()
+        agent.run_once()
+        self.assertEqual(sorted(r[0] for r in client.results), [2, 3])
+
+    def test_revoked_token_stops_the_batch(self):
+        client = FlakyClient([named(1), named(2)], [OdooError("no", 401)])
+        with self.assertRaises(OdooError):
+            self.make(client).run_once()
+        self.assertEqual(self.printed, ["doc1"])
+
+    def test_handover_identifies_what_was_printed(self):
+        client = FlakyClient([named(1), named(1)])
+        agent = self.make(client)
+        agent.run_once()
+        self.assertEqual(len(self.printed), 1, "the same handover again is not printed twice")
+        client.jobs = [named(1, delivery="other")]  # «Retry» in Odoo is a new handover
+        agent.run_once()
+        self.assertEqual(len(self.printed), 2)
+        self.assertEqual([r[2] for r in client.results], ["d1", "d1", "other"])
+
+
+class TestDestinations(AgentCase):
+    def test_only_prints_where_it_offered_to(self):
+        agent = self.make(None)
+        raw = {"format": "raw"}
+        for bad in (
+            named(1, printer="tcp://10.6.6.6:9100", **raw),
+            named(2, printer="tcp://10.0.0.5:22", **raw),
+            named(3, printer="laser", **raw),
+            named(4, printer="tcp://10.0.0.5:9100"),
+            named(5, printer="unknown"),
+            named(6, format="exe"),
+        ):
+            with self.assertLogs("direct_print_agent.agent", "WARNING"):
+                result = agent.process(bad)
+            self.assertFalse(result.ok, bad)
+            self.assertFalse(result.uncertain, bad)
+        self.assertEqual(self.printed, [])
+        self.assertTrue(agent.process(named(7, printer="tcp://10.0.0.5:9100", **raw)).ok)
+
+    def test_new_printer_is_found_without_waiting(self):
+        known = []
+        agent = self.make(None, list_system=lambda: list(known))
+        self.assertFalse(agent.process(named(1)).ok)
+        known.append(LASER)
+        self.assertTrue(agent.process(named(2)).ok)
+
+    def test_empty_document_is_an_error(self):
+        result = self.make(None).process(named(1, content=""))
+        self.assertFalse(result.ok)
+        self.assertIn("empty", result.error)
+        self.assertEqual(self.printed, [])
+
+
+class TestInventory(AgentCase):
+    def test_failure_to_list_is_not_having_no_printers(self):
+        client = FlakyClient([])
+        broken = [False]
+
+        def list_system():
+            if broken[0]:
+                raise printers.PrintError("spooler stopped")
+            return [LASER]
+
+        agent = self.make(client, list_system=list_system)
+        agent.report_printers()
+        self.assertEqual((len(client.printers), client.complete), (2, True))
+        broken[0] = True
+        with self.assertLogs("direct_print_agent.agent", "WARNING"):
+            agent.report_printers()
+        self.assertEqual((len(client.printers), client.complete), (2, False))
+
+    def test_windows_and_cups_failures_are_errors(self):
+        def result(code, out=b"", err=b""):
+            return lambda *a, **k: subprocess.CompletedProcess(a, code, out, err)
+
+        run = patch.object(printers.subprocess, "run", result(1, b"", b"The spooler is stopped"))
+        with run, self.assertRaisesRegex(printers.PrintError, "spooler"):
+            printers._list_windows()
+        run = patch.object(printers.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 1))
+        with run, self.assertRaises(printers.PrintError):
+            printers._list_windows()
+        with patch.object(printers.shutil, "which", return_value="lpstat"):
+            with patch.object(printers.subprocess, "run", result(1, "", "lpstat: No destinations added.\n")):
+                self.assertEqual(printers._list_cups(), [])
+            run = patch.object(printers.subprocess, "run", result(1, "", "lpstat: Connection refused"))
+            with run, self.assertRaises(printers.PrintError):
+                printers._list_cups()
+
+
+class TestUncertain(unittest.TestCase):
+    def test_connection_lost_while_printing(self):
+        """Once connected, some labels may be on paper: it must not be repeated by itself."""
+        with (
+            patch.object(printers.socket, "create_connection") as connect,
+            self.assertRaises(printers.PrintError) as ctx,
+        ):
+            connect.return_value.__enter__.return_value = connect.return_value
+            connect.return_value.sendall.side_effect = [None, ConnectionResetError()]
+            printers.send_raw("tcp://h:9100", b"x", copies=3)
+        self.assertTrue(ctx.exception.uncertain)
+        with self.assertRaises(printers.PrintError) as ctx:
+            printers.send_raw("tcp://127.0.0.1:1", b"x", timeout=1)
+        self.assertFalse(ctx.exception.uncertain)
+
+    def test_copies_go_in_one_connection(self):
+        server = socket.create_server(("127.0.0.1", 0))
+        received = []
+
+        def accept():
+            conn, _ = server.accept()
+            with conn:
+                while chunk := conn.recv(1024):
+                    received.append(chunk)
+
+        thread = threading.Thread(target=accept)
+        thread.start()
+        printers.send_raw(f"tcp://127.0.0.1:{server.getsockname()[1]}", b"^XA^XZ", copies=3)
+        thread.join(5)
+        server.close()
+        self.assertEqual(b"".join(received), b"^XA^XZ" * 3)
+
+
+class TestUrl(unittest.TestCase):
+    def test_only_safe_addresses(self):
+        self.assertEqual(clean_url(" https://Odoo.Example.com/ "), "https://odoo.example.com")
+        for good in ("http://localhost:8069", "http://127.0.0.1:8069", "http://[::1]:8069", "https://x.com/odoo"):
+            self.assertEqual(clean_url(good), good)
+        for bad in (
+            "http://localhost.evil.com",
+            "http://localhost@evil.com",
+            "http://127.0.0.1.evil.com",
+            "https://user:pass@x.com",
+            "https://x.com:99999",
+            "https://",
+            "x.com",
+            "ftp://x.com",
+            "",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                clean_url(bad)
+
+    def test_the_token_never_follows_a_redirect(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                self.end_headers()
+
+            do_GET = do_POST
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with self.assertRaisesRegex(OdooError, "redirects to"):
+                OdooClient(f"http://127.0.0.1:{server.server_port}", "7.secret").fetch_jobs()
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual([path for path, _token in seen], ["/direct_print/agent/jobs"])
+
+    def test_other_servers_are_explained(self):
+        class Page(io.BytesIO):
+            pass
+
+        client = OdooClient("https://x.com", opener=lambda req, timeout: Page(b"<html>login</html>"))
+        with self.assertRaisesRegex(OdooError, "did not answer like Odoo"):
+            client.pair("1-A", "pc", "1")
+
+
+class TestConfig(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "agent.json"
+        self.addCleanup(self._close_logs)  # runs before the folder is deleted
+
+    def save(self, **vals):
+        config = {"url": "https://a.com", "token": "7.secret", "paired_with": {"url": "https://a.com", "db": ""}}
+        save_config(self.path, {**config, **vals})
+
+    def run_main(self, *args):
+        with contextlib.redirect_stderr(io.StringIO()) as err, patch.object(Agent, "run_forever") as run:
+            try:
+                code = main(["--config", str(self.path), *args])
+            except SystemExit as exc:
+                code = exc.code
+        return code, err.getvalue(), run
+
+    def test_token_is_not_sent_to_another_server(self):
+        self.save()
+        for args in (["--url", "https://evil.com"], ["--db", "other"]):
+            before = self.path.read_bytes()
+            code, err, run = self.run_main(*args)
+            self.assertEqual(code, 2)
+            self.assertIn("--pair", err)
+            run.assert_not_called()
+            self.assertEqual(self.path.read_bytes(), before, "and nothing is saved")
+        self.assertEqual(self.run_main("--url", "https://a.com/")[2].call_count, 1, "the same one is fine")
+
+    def test_edited_file_does_not_send_the_token_either(self):
+        self.save(url="https://evil.com")
+        config = load_config(self.path)
+        self.assertFalse(paired(config))
+        code, _err, run = self.run_main("--service")
+        self.assertEqual(code, 1)
+        run.assert_not_called()
+
+    def _close_logs(self):
+        for handler in logging.getLogger().handlers[:]:
+            handler.close()
+            logging.getLogger().removeHandler(handler)
+
+    def test_older_configuration_still_works(self):
+        self.path.write_text(json.dumps({"url": "https://a.com", "token": "7.secret"}), encoding="utf-8")
+        self.assertTrue(paired(load_config(self.path)))
+
+    def test_pairing_errors_are_explained(self):
+        with patch.object(OdooClient, "pair", side_effect=OdooError("Odoo answered 401", 401)):
+            code, err, _run = self.run_main("--url", "https://a.com", "--pair", "1-X")
+        self.assertEqual(code, 1)
+        self.assertIn("Could not pair", err)
+        self.assertFalse(self.path.exists())
+
+    def test_starts_even_if_printers_cannot_be_listed(self):
+        self.save()
+        with patch.object(printers, "list_system_printers", side_effect=printers.PrintError("no spooler")):
+            _code, _err, run = self.run_main()
+        run.assert_called_once()
+
+    def test_file_is_private(self):
+        self.save()
+        if os.name != "nt":
+            self.assertEqual(self.path.stat().st_mode & 0o077, 0)
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["agent.json"], "no temporary files left")
+
+    def test_running_service_takes_the_new_pairing(self):
+        self.save()
+        reload = watch(self.path)
+        self.assertIsNone(reload())
+        self.save(token="7.new-secret-after-pairing")
+        settings = reload()
+        self.assertEqual(settings.client.token, "7.new-secret-after-pairing")
+        self.assertIsNone(reload())
+        self.path.write_text("{half", encoding="utf-8")
+        self.assertIsNone(reload(), "a broken file does not stop the agent")
+
+
+class TestReload(AgentCase):
+    def test_revoked_agent_recovers_after_pairing_again(self):
+        class Revoked(FlakyClient):
+            def fetch_jobs(self):
+                raise OdooError("no", 401)
+
+        class Stop(Exception):
+            pass
+
+        class Last(FlakyClient):
+            def fetch_jobs(self):
+                raise Stop
+
+        new = FlakyClient([named(1)])
+        replacements = [None, Settings(new), None, None]
+        waited = []
+
+        def sleep(seconds):
+            waited.append(seconds)
+            if len(waited) > 5:
+                raise KeyboardInterrupt
+
+        agent = self.make(Revoked([]), reload=lambda: replacements.pop(0) if replacements else None)
+        agent._outbox.append("pending")
+        with (
+            patch.object(agent, "_send_results", wraps=lambda: None),
+            self.assertLogs("direct_print_agent.agent"),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            agent.run_forever(stop_on_unauthorized=False, sleep=sleep)
+        self.assertIs(agent.client, new)
+        self.assertEqual(self.printed, ["doc1"])
+        self.assertEqual(waited[:2], [5, 5], "it does not wait the whole 5 minutes")
+
+    def test_pending_results_only_survive_for_the_same_agent(self):
+        agent = self.make(FlakyClient([]))
+        agent._done["d1"] = True
+        agent.apply(Settings(FlakyClient([])))
+        self.assertTrue(agent._done)
+        other = FlakyClient([])
+        other.identity = ("https://b", None, "1")
+        agent.apply(Settings(other))
+        self.assertFalse(agent._done)
+
+
+if __name__ == "__main__":
+    unittest.main()
