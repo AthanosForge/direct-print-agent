@@ -1,3 +1,5 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
 """python -m direct_print_agent --url https://mycompany.odoo.com --pair 12-AB34CD56
 python -m direct_print_agent                      (runs with the saved configuration; with other options, it saves
                                                    them and ends, since the agent may already be running)

@@ -84,9 +84,15 @@ support@athanosforge.com — tell us your Odoo version, your printer model and t
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The Windows bundle also contains the embeddable Python from python.org
-(PSF License) and SumatraPDF (GPLv3, [source](https://github.com/sumatrapdfreader/sumatrapdf)), which runs as a
-separate program; their licenses are in the `licenses` folder of the bundle.
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Fernando Magdaleno Delgado.
+
+The Windows bundle also contains two programs of others, unmodified, with their licenses in its `licenses` folder:
+
+- The embeddable Python from python.org (PSF License).
+- SumatraPDF 3.6.1 (GPLv3, with MuPDF under the AGPLv3), which the agent starts as a separate program to print. Its
+  licenses and [where to get its source code](third_party/sumatrapdf/README.txt) are in `third_party/sumatrapdf`.
+
+Windows, Zebra and the other names belong to their owners; this project is not affiliated with them.
 
 ---
 

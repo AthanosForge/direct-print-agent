@@ -1,3 +1,5 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
 """Main loop: report printers, fetch jobs, print them, report the result."""
 
 from __future__ import annotations

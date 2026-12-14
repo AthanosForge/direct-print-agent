@@ -1,3 +1,6 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
+
 import base64
 import os
 import sys

@@ -1,3 +1,5 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
 """Guided setup for people who do not use a command line: asks, pairs, shows printers, installs the service."""
 
 from __future__ import annotations

@@ -1,3 +1,5 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
 """Build a ready-to-run Windows bundle of the agent: no Python installation needed on the target PC.
 
     python build_windows.py            -> dist/direct-print-agent-<version>-win64.zip
@@ -49,8 +51,10 @@ same folder and run install.bat again.
 3. Double-click install.bat and follow the questions.
 
 run.bat --list   shows the printers this computer can offer.
-Licenses: the agent is MIT (licenses/direct-print-agent.txt); see the licenses folder.
+Copyright (c) 2026 Fernando Magdaleno Delgado. The agent is free software, MIT license.
 Source code: https://github.com/AthanosForge/direct-print-agent
+It comes with two programs of others: Python (PSF License) and SumatraPDF (GPLv3 and AGPLv3).
+Their licenses, and where to get the source code of SumatraPDF, are in the licenses folder.
 """
 
 
@@ -103,16 +107,10 @@ def build(out_dir: Path, cache: Path) -> Path:
     licenses = stage / "licenses"
     licenses.mkdir()
     shutil.copy2(HERE / "LICENSE", licenses / "direct-print-agent.txt")
-    (licenses / "python.txt").write_text(
-        "Python is distributed under the PSF License: https://docs.python.org/3/license.html\n", encoding="utf-8"
-    )
+    shutil.copy2(stage / "python" / "LICENSE.txt", licenses / "python.txt")
     (stage / "bin").mkdir()
     shutil.copy2(sumatra, stage / "bin" / "SumatraPDF.exe")
-    (licenses / "sumatrapdf.txt").write_text(
-        "SumatraPDF is distributed under the GPLv3; source: https://github.com/sumatrapdfreader/sumatrapdf\n"
-        "It runs as a separate program; the agent only starts it to print.\n",
-        encoding="utf-8",
-    )
+    shutil.copytree(HERE / "third_party" / "sumatrapdf", licenses / "sumatrapdf")
 
     zip_path = out_dir / f"{stage.name}-win64.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:

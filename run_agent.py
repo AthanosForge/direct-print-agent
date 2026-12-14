@@ -1,3 +1,5 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
 """Launcher used by the Windows scheduled task and the systemd unit (works without installing the package)."""
 
 import sys

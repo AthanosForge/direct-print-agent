@@ -1,3 +1,5 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
 """Talks to Odoo. Only outgoing HTTPS requests: nothing to open in the customer's firewall."""
 
 from __future__ import annotations

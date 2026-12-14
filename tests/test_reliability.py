@@ -1,3 +1,5 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
 """What must hold when something fails: the network, Odoo, the printer, Windows or CUPS, or the settings."""
 
 import base64

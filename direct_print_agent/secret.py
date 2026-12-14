@@ -1,3 +1,5 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
 """Keep the agent token encrypted at rest on Windows (DPAPI), without extra libraries.
 
 The machine scope is used so the token also works when the agent runs as SYSTEM (at startup). It stops

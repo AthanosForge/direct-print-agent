@@ -1,3 +1,5 @@
+# Copyright 2026 Fernando Magdaleno Delgado
+# License MIT (see the LICENSE file).
 """Run the agent in the background, started with the computer, without extra libraries.
 
 - Windows: a scheduled task. By default it starts when the user logs on (it then sees the same printers as
