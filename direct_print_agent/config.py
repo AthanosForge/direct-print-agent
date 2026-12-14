@@ -82,7 +82,9 @@ def settings_from(config: dict) -> Settings:
 
 
 def watch(path: Path) -> Callable[[], Settings | None]:
-    """A function that returns the new settings when the file changes, and None otherwise."""
+    """A function that returns the new settings when the file changes, and None otherwise.
+
+    Call it before reading the file: a change made in between is then noticed too."""
 
     def stamp() -> tuple[int, int] | None:
         try:

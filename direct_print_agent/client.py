@@ -4,23 +4,39 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
+_logger = logging.getLogger(__name__)
+
 TIMEOUT = 30
+MAX_BODY = 250_000  # Odoo takes up to 256 KiB
 MAX_LOST = 20  # requests without an answer that are remembered
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 ODOO_PAGE = re.compile(r"/(odoo|web)(/.*)?$")  # what people copy from the browser: https://x.odoo.com/odoo/sales
 
 
 class OdooError(Exception):
+    """`status` is the one of the HTTP answer (200 if it made no sense), or None if there was no answer."""
+
     def __init__(self, message: str, status: int | None = None, retry_after: int = 0):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+
+
+def encode(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=False).encode(errors="replace")
+
+
+def _is_job(job: object) -> bool:
+    if not isinstance(job, dict) or type(job.get("id")) is not int:
+        return False
+    return isinstance(job.get("delivery"), str) and bool(job["delivery"])
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -76,7 +92,7 @@ class OdooClient:
         # The scheme was checked in __init__ (https, or http only for localhost).
         req = urllib.request.Request(  # noqa: S310
             self.base_url + path,
-            data=json.dumps(data or {}).encode(),
+            data=encode(data or {}),
             headers=headers,
             method="POST",
         )
@@ -94,9 +110,9 @@ class OdooClient:
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             raise OdooError(f"Cannot reach Odoo: {exc}") from exc
         except ValueError as exc:  # a web page instead of JSON: another server, a proxy or a captive portal
-            raise OdooError("The server did not answer like Odoo with Direct Print installed") from exc
+            raise OdooError("The server did not answer like Odoo with Direct Print installed", 200) from exc
         if not isinstance(answer, dict):
-            raise OdooError("The server did not answer like Odoo with Direct Print installed")
+            raise OdooError("The server did not answer like Odoo with Direct Print installed", 200)
         return answer
 
     def pair(self, code: str, hostname: str, version: str) -> str:
@@ -112,9 +128,17 @@ class OdooClient:
 
         `complete` is False when some could not be read: Odoo must not take the missing ones as removed.
         """
-        answer = self._post(
-            "/direct_print/agent/printers", {"printers": printers, "version": version, "complete": complete}
-        )
+        data = {"printers": list(printers), "version": version, "complete": complete}
+        while len(encode(data)) > MAX_BODY and data["printers"]:
+            data["printers"] = data["printers"][: len(data["printers"]) * 9 // 10]
+            data["complete"] = False
+        if len(data["printers"]) < len(printers):
+            _logger.warning(
+                "Too many printers for one request: only %s of %s were reported to Odoo",
+                len(data["printers"]),
+                len(printers),
+            )
+        answer = self._post("/direct_print/agent/printers", data)
         latest = answer.get("latest_version")
         return latest if isinstance(latest, str) and len(latest) <= 32 else ""
 
@@ -126,7 +150,7 @@ class OdooClient:
             jobs = self._post("/direct_print/agent/jobs", {"poll": poll, "lost": self._lost}).get("jobs")
             if not isinstance(jobs, list):  # e.g. an empty answer: it may have had jobs
                 raise OdooError("The answer of Odoo is not complete")
-            if not all(isinstance(job, dict) and type(job.get("id")) is int for job in jobs):
+            if not all(_is_job(job) for job in jobs):  # e.g. without its delivery, which is needed to confirm it
                 raise OdooError("The answer of Odoo has jobs that can't be read")
         except OdooError as exc:
             if exc.status not in (401, 429):  # those are refusals: no job was handed over
@@ -135,10 +159,14 @@ class OdooClient:
         self._lost = []
         return jobs
 
-    def send_result(self, job_id: int, ok: bool, error: str = "", delivery: str = "", uncertain: bool = False) -> None:
-        """`delivery` is the one that came with the job: Odoo ignores the answer to an older one."""
+    def send_result(self, job_id: int, ok: bool, error: str = "", delivery: str = "", uncertain: bool = False) -> dict:
+        """`delivery` is the one that came with the job: Odoo ignores the answer to an older one.
+
+        Returns the answer of Odoo: "valid" has the deliveries of the same batch that may still be printed."""
         data = {"ok": ok, "error": error[:500], "uncertain": uncertain}
         if delivery:
             data["delivery"] = delivery
-        if self._post(f"/direct_print/agent/jobs/{int(job_id)}/result", data).get("ok") is not True:
-            raise OdooError("Odoo did not confirm that it has the result")
+        answer = self._post(f"/direct_print/agent/jobs/{int(job_id)}/result", data)
+        if answer.get("ok") is not True:
+            raise OdooError("Odoo did not confirm that it has the result", 200)
+        return answer

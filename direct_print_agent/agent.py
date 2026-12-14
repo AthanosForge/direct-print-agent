@@ -35,7 +35,24 @@ REMEMBER_JOBS = 500
 MAX_COPIES = 100
 MAX_PENDING = 20  # results Odoo does not take: with more, stop asking for jobs until it does
 KEEP_RESULT = 1800  # stop insisting on a result Odoo answers with an error page; it marks the job by itself
+LEASE = 480  # without news from Odoo for this long, print nothing else: after 10 minutes it takes the jobs as lost
 REFUSED = {400, 404, 409, 410, 413, 422}  # Odoo does not want this result, now or later (e.g. the job was deleted)
+
+
+def stops_everything(exc: OdooError) -> bool:
+    """No connection, asked to wait, token revoked or another address: not a problem of one request."""
+    return exc.status is None or exc.status in (401, 429) or 300 <= exc.status < 400
+
+
+class Moment:
+    """When something happened. By both clocks: one may not count the time the computer was asleep, and the other
+    may be changed."""
+
+    def __init__(self) -> None:
+        self._monotonic, self._wall = time.monotonic(), time.time()
+
+    def age(self) -> float:
+        return max(time.monotonic() - self._monotonic, time.time() - self._wall)
 
 
 @dataclass
@@ -90,31 +107,48 @@ class Agent:
         self._system: list[backends.Printer] | None = None  # last list read from this computer
         self._next_report: float = 0
         self._warned_version = ""
+        self._list_problem = ""
         self._failures = False  # in the last batch
+        self._batch: set[str] = set()  # deliveries of the last batch that Odoo has not taken back
+        self._heard = Moment()  # when Odoo last said that the batch is ours
 
     # --- printers ---
 
-    def _raw(self, check: bool) -> list[backends.Printer]:
-        if not check:
-            return self.raw_printers
+    def label_printers(self) -> list[backends.Printer]:
+        """The ones set up here, with their status now."""
         return [backends.Printer(p.key, p.name, p.kind, self._raw_status(p.key)) for p in self.raw_printers]
 
     def printers(self, check_raw: bool = False) -> list[backends.Printer]:
         """Every printer of this computer. Raises PrintError if the system cannot list them."""
         self._system = self._list_system()
-        return [*self._system, *self._raw(check_raw)]
+        return [*self._system, *(self.label_printers() if check_raw else self.raw_printers)]
 
     def report_printers(self) -> None:
         complete = True
         try:
             printers = self.printers(check_raw=True)
+            self._list_problem = ""
         except Exception as exc:
             # Not the same as having none: Odoo would hide them all. Send what is known, marked as incomplete.
-            _logger.warning("Cannot list the printers of this computer: %s", exc)
+            # Once, not every minute: a computer with only label printers may never have a system to print with.
+            level = logging.DEBUG if str(exc) == self._list_problem else logging.WARNING
+            _logger.log(level, "Cannot list the printers of this computer: %s", exc)
+            self._list_problem = str(exc)
             complete = False
-            printers = [*(self._system or []), *self._raw(True)]
-        latest = self.client.send_printers([p.as_dict() for p in printers], version=__version__, complete=complete)
+            printers = [*(self._system or []), *self.label_printers()]
         self._next_report = time.monotonic() + (PRINTERS_EVERY if complete else PRINTERS_RETRY)
+        # The ones set up here first: if they do not all fit, the last ones are left out.
+        printers.sort(key=lambda p: p.kind != "raw")
+        try:
+            latest = self.client.send_printers([p.as_dict() for p in printers], version=__version__, complete=complete)
+        except OdooError as exc:
+            self._next_report = 0
+            if stops_everything(exc):
+                raise
+            # Odoo does not take the list, but the printers it already knows can go on working.
+            self._next_report = time.monotonic() + PRINTERS_RETRY
+            _logger.warning("Odoo did not take the list of printers (%s); trying again later", exc)
+            return
         if latest and newer_than(latest, __version__) and latest != self._warned_version:
             self._warned_version = latest
             _logger.warning("A new version of the agent is available (%s, this one is %s).", latest, __version__)
@@ -183,14 +217,16 @@ class Agent:
             if time.monotonic() < item.next_try:
                 self._outbox.append(item)
                 continue
+            asked = Moment()
             try:
-                self.client.send_result(
+                answer = self.client.send_result(
                     item.job_id, result.ok, result.error, delivery=item.delivery, uncertain=result.uncertain
                 )
+                self._confirmed(item.delivery, answer or {}, asked)
             except OdooError as exc:
                 if exc.status in REFUSED:
                     _logger.warning("Odoo refused the result of job %s (%s)", item.job_id, exc.status)
-                elif exc.status is not None and exc.status >= 500:
+                elif not stops_everything(exc):
                     # It may be this one job: keep it, but let the others through.
                     if time.monotonic() - item.since < KEEP_RESULT:
                         item.next_try = time.monotonic() + min(POLL_SECONDS * 2**item.tries, MAX_BACKOFF)
@@ -198,9 +234,32 @@ class Agent:
                         self._outbox.append(item)
                     else:
                         _logger.error("Giving up on the result of job %s: %s", item.job_id, exc)
-                else:  # no connection, asked to wait, token revoked...: the rest would fail too
+                else:  # the rest would fail too
                     self._outbox += waiting[index:]
                     raise
+
+    def _confirmed(self, delivery: str, answer: dict, asked: Moment) -> None:
+        """Odoo has a result of this batch: it says which of the others are still to be printed by this agent."""
+        if delivery not in self._batch:
+            return
+        valid = answer.get("valid")
+        if isinstance(valid, list):  # older modules do not say it
+            self._batch.intersection_update(str(other) for other in valid)
+        if not answer.get("ignored"):
+            self._heard = asked
+
+    def _still_ours(self, job: dict, delivery: str) -> Result | None:
+        """None if it can be printed, else what to tell Odoo. If the batch took too long, Odoo has told the user that
+        it was lost and they may have printed it again."""
+        if not delivery or delivery in self._done:
+            return None
+        if delivery not in self._batch:
+            _logger.warning("Job %s is not printed: Odoo no longer expects it from this delivery", job["id"])
+            return Result(False, "Not printed: it was taken as lost before its turn")
+        if self._heard.age() > LEASE:
+            _logger.warning("Job %s is not printed: too long without confirming it with Odoo", job["id"])
+            return Result(False, "Not printed: too long without an answer from Odoo")
+        return None
 
     def run_once(self) -> int:
         """One poll. Returns how many jobs were handled."""
@@ -209,14 +268,18 @@ class Agent:
             raise OdooError("Odoo does not take the results of the last jobs: waiting before printing more")
         if time.monotonic() >= self._next_report:
             self.report_printers()
+        asked = Moment()
         jobs = self.client.fetch_jobs()
+        self._heard = asked
+        self._batch = {str(job.get("delivery") or "") for job in jobs}
         self._failures = False
         problem = None
         for job in jobs:
-            # Odoo has already handed over the whole batch, so all of it is printed even if Odoo stops answering.
-            result = self.process(job)
+            # Odoo has already handed over the whole batch, so it is printed even if Odoo stops answering for a while.
+            delivery = str(job.get("delivery") or "")
+            result = self._still_ours(job, delivery) or self.process(job)
             self._failures |= not result.ok
-            self._outbox.append(PendingResult(int(job["id"]), str(job.get("delivery") or ""), result))
+            self._outbox.append(PendingResult(int(job["id"]), delivery, result))
             if problem is None:
                 try:
                     self._send_results()

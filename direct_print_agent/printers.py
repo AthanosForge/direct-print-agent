@@ -207,7 +207,8 @@ def cups_command(key: str, title: str, copies: int = 1, duplex: bool = False, pa
 
 def _list_cups() -> list[Printer]:
     if not shutil.which("lpstat"):
-        return []
+        # Not the same as having no printers: it may be missing only for the service, or while CUPS is updated.
+        raise PrintError("lpstat was not found: install the CUPS client to use the printers of this computer")
     try:
         res = subprocess.run(
             ["lpstat", "-p"], capture_output=True, text=True, timeout=10, check=False, env={**os.environ, "LC_ALL": "C"}

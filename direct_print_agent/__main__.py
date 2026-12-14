@@ -1,5 +1,6 @@
 """python -m direct_print_agent --url https://mycompany.odoo.com --pair 12-AB34CD56
-python -m direct_print_agent                      (runs with the saved configuration)
+python -m direct_print_agent                      (runs with the saved configuration; with other options, it saves
+                                                   them and ends, since the agent may already be running)
 python -m direct_print_agent --install-service    (starts it with the computer)
 """
 
@@ -65,6 +66,7 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace, argv: list[st
     if args.uninstall_service:
         return _service_action(service.uninstall)
 
+    reload = watch(args.config)
     try:
         config = load_config(args.config)
     except ValueError as exc:
@@ -123,13 +125,18 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace, argv: list[st
             _logger.error("Not starting: %s", message)
             return 1
         parser.error(message)
-    if not args.service:
+    changed = bool(args.pair or args.raw or args.pdf_settings or args.url or args.db is not None)
+    if changed or args.install_service:
         save_config(args.config, config)
     if args.install_service:
         return _service_action(service.install, args.config, args.at_startup)
+    if changed and not args.service:
+        # It does not go on running: there may be an agent doing it already, as a service.
+        print("Saved. If the agent is running, it takes the change in a few seconds; if not, start it without options.")
+        return 0
 
     settings = settings_from(config)
-    agent = Agent(settings.client, settings.raw_printers, pdf_settings=settings.pdf_settings, reload=watch(args.config))
+    agent = Agent(settings.client, settings.raw_printers, pdf_settings=settings.pdf_settings, reload=reload)
     # Without listing the printers here: if that failed, the service would stop before its recovery loop.
     _logger.info("Agent %s starting", __version__)
     try:
@@ -146,12 +153,13 @@ def list_printers(config: dict) -> int:
     agent = Agent(OdooClient("http://localhost"), raw)
     try:
         printers = agent.printers(check_raw=True)
+        code = 0
     except PrintError as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        printers, code = agent.label_printers(), 1
     for p in printers:
         print(f"{p.kind:4} {p.status:8} {p.name}  ({p.key})")
-    return 0
+    return code
 
 
 def argv_given(argv: list[str] | None) -> bool:

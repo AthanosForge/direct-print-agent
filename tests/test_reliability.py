@@ -144,6 +144,88 @@ class TestResults(AgentCase):
         self.assertEqual([r[2] for r in client.results], ["d1", "d1", "other"])
 
 
+class Batches(FlakyClient):
+    """Says what may still be printed, like Odoo."""
+
+    valid = None
+    ignored = False
+
+    def send_result(self, *args, **kw):
+        super().send_result(*args, **kw)
+        return {"ok": True, "ignored": self.ignored, "valid": self.valid}
+
+
+class TestSlowBatch(AgentCase):
+    def test_what_odoo_took_as_lost_is_not_printed(self):
+        """The first one took so long that the user has already sent the others again."""
+        client = Batches([named(1), named(2), named(3)])
+        client.valid = ["d3"]
+        with self.assertLogs("direct_print_agent.agent", "WARNING"):
+            self.make(client).run_once()
+        self.assertEqual(self.printed, ["doc1", "doc3"])
+        self.assertEqual([r[:2] for r in client.results], [(1, True), (2, False), (3, True)])
+        self.assertFalse(client.results[1][3], "nothing came out")
+
+    def test_nothing_is_printed_after_too_long_without_odoo(self):
+        for clock in ("monotonic", "time"):
+            client = Batches([named(1), named(2), named(3)], [OdooError("down")])
+            agent = self.make(client)
+            real = getattr(time, clock)
+            late = patch(f"direct_print_agent.agent.time.{clock}", lambda real=real: real() + 500)
+            self.addCleanup(patch.stopall)
+
+            def slow(key, data, title, late=late, **kw):
+                self.printed.append(title)
+                if len(self.printed) == 1:
+                    late.start()
+
+            agent._print_pdf = slow
+            with self.assertLogs("direct_print_agent.agent", "WARNING"), self.assertRaises(OdooError):
+                agent.run_once()
+            late.stop()
+            self.assertEqual(self.printed, ["doc1"], clock)
+            self.assertEqual([(p.job_id, p.result.ok) for p in agent._outbox], [(1, True), (2, False), (3, False)])
+
+    def test_a_slow_batch_goes_on_while_odoo_confirms_it(self):
+        client = Batches([named(1), named(2), named(3)])
+        client.valid = ["d1", "d2", "d3"]
+        now = [time.monotonic()]
+        agent = self.make(client)
+
+        def slow(key, data, title, **kw):
+            self.printed.append(title)
+            now[0] += 400
+
+        agent._print_pdf = slow
+        with patch("direct_print_agent.agent.time.monotonic", lambda: now[0]):
+            agent.run_once()
+        self.assertEqual(self.printed, ["doc1", "doc2", "doc3"])
+
+    def test_an_answer_that_makes_no_sense_does_not_stop_the_rest(self):
+        """One result that Odoo never confirms: the others, and new jobs, go on."""
+        client = FakeClient([named(1)])
+        agent = self.make(client)
+        bad = OdooClient("https://x.com", "7.a", opener=lambda req, timeout: io.BytesIO(b"{}"))
+
+        def send_result(job_id, ok, error="", delivery="", uncertain=False):
+            if job_id == 1:
+                bad.send_result(job_id, ok)
+            client.results.append(job_id)
+
+        client.send_result = send_result
+        agent.run_once()
+        client.jobs = [named(2)]
+        agent.run_once()
+        self.assertEqual((self.printed, client.results), (["doc1", "doc2"], [2]))
+        self.assertEqual([p.job_id for p in agent._outbox], [1])
+        with (
+            patch("direct_print_agent.agent.time.monotonic", return_value=time.monotonic() + 7200),
+            self.assertLogs("direct_print_agent.agent", "ERROR"),
+        ):
+            agent.run_once()
+        self.assertEqual((self.printed, agent._outbox), (["doc1", "doc2"], []))
+
+
 class TestDestinations(AgentCase):
     def test_only_prints_where_it_offered_to(self):
         agent = self.make(None)
@@ -211,6 +293,48 @@ class TestInventory(AgentCase):
             run = patch.object(printers.subprocess, "run", result(1, "", "lpstat: Connection refused"))
             with run, self.assertRaises(printers.PrintError):
                 printers._list_cups()
+
+    def test_no_lpstat_is_not_having_no_printers(self):
+        client = FlakyClient([])
+        agent = self.make(client, list_system=printers._list_cups)
+        agent._system = [LASER]
+        with patch.object(printers.shutil, "which", return_value=None):
+            with self.assertLogs("direct_print_agent.agent", "WARNING"):
+                agent.report_printers()
+            with self.assertNoLogs("direct_print_agent.agent", "WARNING"):
+                agent.report_printers()
+        self.assertEqual((len(client.printers), client.complete), (2, False))
+
+    def test_a_long_list_fits_in_a_request(self):
+        sent = []
+
+        def opener(req, timeout):
+            sent.append(req.data)
+            return io.BytesIO(b'{"ok": true}')
+
+        client = OdooClient("https://x.com", "7.a", opener=opener)
+        accented = [{"key": f"{i}" + "á" * 50, "name": "ñ" * 50, "kind": "pdf"} for i in range(450)]
+        client.send_printers(accented)
+        self.assertTrue(json.loads(sent[0])["complete"], "accents take two bytes, not six")
+        with self.assertLogs("direct_print_agent.client", "WARNING"):
+            client.send_printers(accented * 5)
+        self.assertLessEqual(len(sent[1]), 256 * 1024)
+        self.assertFalse(json.loads(sent[1])["complete"], "Odoo must not hide the rest")
+
+    def test_a_refused_list_does_not_stop_the_jobs(self):
+        client = FakeClient([named(1)])
+        calls = []
+
+        def send_printers(*args, **kw):
+            calls.append(1)
+            raise OdooError("too large", 413)
+
+        client.send_printers = send_printers
+        agent = self.make(client)
+        with self.assertLogs("direct_print_agent.agent", "WARNING"):
+            agent.run_once()
+        agent.run_once()
+        self.assertEqual((self.printed, len(calls)), (["doc1"], 1))
 
 
 class TestUncertain(unittest.TestCase):
@@ -353,7 +477,7 @@ class TestUrl(unittest.TestCase):
     def test_lost_answers_are_asked_again(self):
         sent, answers = (
             [],
-            [b'{"jobs": [{"id"', http.client.IncompleteRead(b"x", 5), b"", b'{"jobs": [null, {"id": 1}]}'],
+            [b'{"jobs": [{"id"', http.client.IncompleteRead(b"x", 5), b"", b'{"jobs": [{"id": 1}]}'],
         )
         answers += [b'{"jobs": []}', b'{"jobs": []}']
 
@@ -417,7 +541,7 @@ class TestConfig(unittest.TestCase):
             self.assertIn("--pair", err)
             run.assert_not_called()
             self.assertEqual(self.path.read_bytes(), before, "and nothing is saved")
-        self.assertEqual(self.run_main("--url", "https://a.com/")[2].call_count, 1, "the same one is fine")
+        self.assertEqual(self.run_main("--url", "https://a.com/")[0], 0, "the same one is fine")
 
     def test_edited_file_does_not_send_the_token_either(self):
         self.save(url="https://evil.com")
@@ -466,6 +590,33 @@ class TestConfig(unittest.TestCase):
             self.assertIsNone(reload(), wrong)
         self.path.write_text(json.dumps({**good, "raw_printers": {"Zebra 2": "tcp://h"}}), encoding="utf-8")
         self.assertEqual([printer.name for printer in reload().raw_printers], ["Zebra 2"])
+
+    def test_changing_an_option_does_not_start_another_agent(self):
+        self.save()
+        for args in (["--pdf-settings", "fit"], ["--raw", "Zebra=tcp://10.0.0.5:9100"]):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code, _err, run = self.run_main(*args)
+            self.assertEqual(code, 0)
+            self.assertIn("Saved", out.getvalue())
+            run.assert_not_called()
+        config = load_config(self.path)
+        self.assertEqual((config["pdf_settings"], config["raw_printers"]), ("fit", {"Zebra": "tcp://10.0.0.5:9100"}))
+        before = self.path.read_bytes()
+        self.run_main()[2].assert_called_once()
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_pairing_while_the_service_starts_is_noticed(self):
+        self.save()
+
+        def load(path):
+            config = load_config(path)
+            self.save(token="7.paired-right-after-reading-it")
+            return config
+
+        with patch("direct_print_agent.__main__.load_config", load), patch.object(Agent, "__init__") as init:
+            init.return_value = None
+            self.run_main("--service")
+        self.assertEqual(init.call_args.kwargs["reload"]().client.token, "7.paired-right-after-reading-it")
 
     def test_broken_file_can_be_replaced_by_pairing(self):
         self.path.write_text("{half", encoding="utf-8")

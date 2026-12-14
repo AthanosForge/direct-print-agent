@@ -15,7 +15,8 @@ sends it to the right printer.
 - **Only prints where it offered to:** the printers of this computer and the label printers you set up here, whatever
   address Odoo asks for.
 - **No double prints:** every handover is confirmed by its own number. If the connection with a printer is lost half
-  way, the job is marked as failed for you to check the paper, instead of being repeated.
+  way, the job is marked as failed for you to check the paper, instead of being repeated. If a batch takes so long that
+  Odoo has given it up (e.g. the computer was asleep), the rest of it is not printed.
 - **No dependencies:** Python 3.10+ standard library only.
 
 It works with Direct Print on Odoo 18, 19 and 20. The Odoo module is sold on the Odoo Apps Store; this agent is free
@@ -43,13 +44,13 @@ The full user guide, in English and Spanish: [athanosforge.com](https://athanosf
 | --- | --- |
 | `run.bat --list` (`python3 run_agent.py --list`) | Show the printers found and their status |
 | `run.bat --setup` | Run the guided setup again |
-| `run.bat --pdf-settings fit` | Shrink PDFs to the paper (default `noscale`, right for labels) |
+| `run.bat --pdf-settings fit` | Shrink PDFs to the paper (default `noscale`, right for labels) and end |
 | `run.bat --install-service [--at-startup]` | Start with the user's session (or with Windows, as SYSTEM); a `systemd` unit on Linux |
 | `run.bat --uninstall-service` | Stop starting automatically |
 
 To pair it again, or with another Odoo or database, generate a new code and run
-`run.bat --url https://... --pair CODE` (or `--setup`). If the agent is running as a service it picks up the change by
-itself. Changing `--url` or `--db` without a code is refused.
+`run.bat --url https://... --pair CODE` (or `--setup`). It saves the pairing and ends: an
+agent that is already running picks up the change by itself; if there is none, start it with `run.bat`. Changing `--url` or `--db` without a code is refused.
 
 With `--at-startup` the agent runs as SYSTEM, so only administrators should be able to change its folder: the Windows
 bundle sets those permissions on its own folder when it installs the service.

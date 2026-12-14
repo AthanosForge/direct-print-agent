@@ -64,7 +64,7 @@ class TestAgent(unittest.TestCase):
     def test_reports_printers_and_prints(self):
         agent, client = self.make([job(1), job(2, "raw", "tcp://10.0.0.5:9100", b"^XA^XZ")])
         self.assertEqual(agent.run_once(), 2)
-        self.assertEqual([(p["kind"], p["status"]) for p in client.printers], [("pdf", "unknown"), ("raw", "offline")])
+        self.assertEqual([(p["kind"], p["status"]) for p in client.printers], [("raw", "offline"), ("pdf", "unknown")])
         self.assertTrue(client.version)
         self.assertEqual(self.printed, [("pdf", "laser", b"%PDF"), ("raw", "tcp://10.0.0.5:9100", b"^XA^XZ")])
         self.assertEqual(client.results, [(1, True, ""), (2, True, "")])

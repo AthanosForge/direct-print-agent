@@ -67,11 +67,13 @@ def run(
     save(config_path, config)
 
     raw = [Printer(key=k, name=n, kind="raw") for n, k in config.get("raw_printers", {}).items()]
+    agent = Agent(client, raw)
     try:
-        printers = Agent(client, raw).printers(check_raw=True)
+        printers = agent.printers(check_raw=True)
     except PrintError as exc:
         say(f"\n{exc}")  # the agent keeps trying when it runs
-    else:
+        printers = agent.label_printers()
+    if printers:
         say("\nPrinters this agent will offer to Odoo:")
         for printer in printers:
             say(f"  - {printer.name} ({printer.status})")
