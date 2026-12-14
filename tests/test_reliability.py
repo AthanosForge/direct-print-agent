@@ -1,6 +1,7 @@
 """What must hold when something fails: the network, Odoo, the printer, Windows or CUPS, or the settings."""
 
 import contextlib
+import http.client
 import http.server
 import io
 import json
@@ -28,8 +29,6 @@ ZEBRA = printers.Printer("tcp://10.0.0.5:9100", "Zebra", "raw")
 
 class FlakyClient(FakeClient):
     """Fails with the given errors, in order, when a result is sent."""
-
-    identity = ("https://a", None, "1")
 
     def __init__(self, jobs, errors=()):
         super().__init__(jobs)
@@ -251,6 +250,27 @@ class TestUrl(unittest.TestCase):
             server.shutdown()
             server.server_close()
         self.assertEqual([path for path, _token in seen], ["/direct_print/agent/jobs"])
+
+    def test_lost_answers_are_asked_again(self):
+        sent, answers = [], [b'{"jobs": [{"id"', http.client.IncompleteRead(b"x", 5), b'{"jobs": []}', b"{}"]
+
+        def opener(req, timeout):
+            sent.append(json.loads(req.data))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return io.BytesIO(answer)
+
+        client = OdooClient("https://x.com", "7.a", opener=opener)
+        for _try in range(2):
+            with self.assertRaises(OdooError):
+                client.fetch_jobs()
+        again = OdooClient("https://x.com", "7.b", opener=opener)
+        again.take_over(client)  # paired again meanwhile
+        again.fetch_jobs()
+        again.fetch_jobs()
+        self.assertEqual(sent[2]["lost"], [sent[0]["poll"], sent[1]["poll"]])
+        self.assertEqual(sent[3]["lost"], [])
 
     def test_other_servers_are_explained(self):
         class Page(io.BytesIO):

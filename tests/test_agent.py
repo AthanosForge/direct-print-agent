@@ -11,6 +11,11 @@ from direct_print_agent.client import OdooClient, OdooError
 
 
 class FakeClient:
+    identity = ("https://a", None, "1")
+
+    def take_over(self, previous):
+        pass
+
     def __init__(self, jobs):
         self.jobs = list(jobs)
         self.results = []
@@ -165,7 +170,7 @@ class TestClient(unittest.TestCase):
 
         client = OdooClient("https://odoo.example.com/", "7.secret", opener=opener)
         self.assertEqual(client.fetch_jobs(), [])
-        self.assertEqual(seen, [("https://odoo.example.com/direct_print/agent/jobs", "Bearer 7.secret", {})])
+        self.assertEqual(seen[0][:2], ("https://odoo.example.com/direct_print/agent/jobs", "Bearer 7.secret"))
 
     def test_sends_database_header_when_given(self):
         seen = []

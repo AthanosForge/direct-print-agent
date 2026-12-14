@@ -7,8 +7,10 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 TIMEOUT = 30
+MAX_LOST = 20  # requests without an answer that are remembered
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -44,12 +46,17 @@ class OdooClient:
         self.token = token
         # Only needed when the server hosts several databases (sent as X-Odoo-Database, Odoo 17+).
         self.database = database or None
+        self._lost: list[str] = []
         self._open = opener or urllib.request.build_opener(_NoRedirect).open
 
     @property
     def identity(self) -> tuple[str, str | None, str]:
         """Which agent of which Odoo this is: the same one after pairing it again (the token is `<id>.<secret>`)."""
         return self.base_url, self.database, (self.token or "").partition(".")[0]
+
+    def take_over(self, previous: OdooClient) -> None:
+        """Continue the work of another client of the same agent (it has been paired again)."""
+        self._lost = previous._lost
 
     def _post(self, path: str, data: dict | None = None) -> dict:
         headers = {"Content-Type": "application/json", "User-Agent": "direct-print-agent"}
@@ -103,7 +110,17 @@ class OdooClient:
         return latest if isinstance(latest, str) and len(latest) <= 32 else ""
 
     def fetch_jobs(self) -> list[dict]:
-        return self._post("/direct_print/agent/jobs").get("jobs") or []
+        """Ask for work. If an answer gets lost on the way, the next request says which one, so that Odoo hands
+        those jobs over again: it had already marked them as sent."""
+        poll = uuid.uuid4().hex
+        try:
+            answer = self._post("/direct_print/agent/jobs", {"poll": poll, "lost": self._lost})
+        except OdooError as exc:
+            if exc.status not in (401, 429):  # those are refusals: no job was handed over
+                self._lost = [*self._lost, poll][-MAX_LOST:]
+            raise
+        self._lost = []
+        return answer.get("jobs") or []
 
     def send_result(self, job_id: int, ok: bool, error: str = "", delivery: str = "", uncertain: bool = False) -> None:
         """`delivery` is the one that came with the job: Odoo ignores the answer to an older one."""

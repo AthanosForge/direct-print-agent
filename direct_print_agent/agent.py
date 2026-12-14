@@ -222,6 +222,8 @@ class Agent:
             # Another Odoo, or another agent: what was printed or pending for the old one means nothing there.
             self._done.clear()
             self._outbox.clear()
+        else:
+            settings.client.take_over(self.client)
         self.client = settings.client
         self.raw_printers = settings.raw_printers
         self.pdf_settings = settings.pdf_settings
